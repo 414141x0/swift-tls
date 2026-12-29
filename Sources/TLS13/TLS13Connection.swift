@@ -4,6 +4,7 @@
 import CTLSNet
 public import CryptoX509
 public import TLS13Core
+public import TLSTypes
 
 // MARK: - RAII POSIX TCP Socket
 
@@ -115,6 +116,8 @@ public struct TLS13Connection: ~Copyable {
                     needIO = true
                 case .handshakeProgress:
                     continue
+                case .capabilityRequired:
+                    throw .invalidState
                 case .handshakeComplete(let info):
                     negotiated = info
                 case .closeNotify:
@@ -165,7 +168,7 @@ public struct TLS13Connection: ~Copyable {
             case .closeNotify:
                 peerClosed = true
                 return []
-            case .handshakeProgress, .handshakeComplete:
+            case .handshakeProgress, .handshakeComplete, .capabilityRequired:
                 continue
             case .needMoreData:
                 var ms = ioScratch.mutableSpan

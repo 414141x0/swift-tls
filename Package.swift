@@ -1,7 +1,8 @@
 // swift-tools-version: 6.2
-// swift-tls13 — Pure Embedded Swift RFC 8446 TLS 1.3 Stack
+// swift-tls13 — Pure Embedded Swift TLS 1.3 & QUIC TLS Stack
 // Layered into:
-//   - TLS13Core (pure sans-I/O RFC 8446 state machine: CryptoCore + CryptoX509 only, zero sockets)
+//   - TLSTypes  (zero-dependency TLS protocol vocabulary shared by Stream TLS, DTLS, and QUIC)
+//   - TLS13Core (pure sans-I/O RFC 8446 Client + Server + Hybrid PQ + QUIC TLS: zero sockets/I/O)
 //   - TLS13     (POSIX TCP adapter + HTTP/1.1 client over TLS13Core, CTLSNet, ByteCodecs, SIMDKit)
 
 import Foundation
@@ -21,6 +22,7 @@ let package = Package(
     name: "swift-tls13",
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
+        .library(name: "TLSTypes", targets: ["TLSTypes"]),
         .library(name: "TLS13Core", targets: ["TLS13Core"]),
         .library(name: "TLS13", targets: ["TLS13"]),
         .executable(name: "TLS13LiveTest", targets: ["TLS13LiveTest"]),
@@ -41,8 +43,13 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "TLSTypes",
+            swiftSettings: embeddedSettings
+        ),
+        .target(
             name: "TLS13Core",
             dependencies: [
+                "TLSTypes",
                 .product(name: "CryptoCore", package: "swift-cryptography"),
                 .product(name: "CryptoX509", package: "swift-cryptography"),
             ],
@@ -51,6 +58,7 @@ let package = Package(
         .target(
             name: "TLS13",
             dependencies: [
+                "TLSTypes",
                 "TLS13Core",
                 "CTLSNet",
                 .product(name: "CryptoX509", package: "swift-cryptography"),
@@ -61,7 +69,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "TLS13LiveTest",
-            dependencies: ["TLS13Core", "TLS13"],
+            dependencies: ["TLSTypes", "TLS13Core", "TLS13"],
             swiftSettings: embeddedSettings
         ),
     ]

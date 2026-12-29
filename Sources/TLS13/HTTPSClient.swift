@@ -6,6 +6,7 @@ import CTLSNet
 public import CryptoX509
 import SIMDKit
 public import TLS13Core
+public import TLSTypes
 
 /// Parsed HTTPS response returned by ``HTTPSClient``.
 public struct HTTPSResponse: Sendable {

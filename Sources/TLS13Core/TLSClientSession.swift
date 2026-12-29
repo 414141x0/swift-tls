@@ -1,20 +1,14 @@
 // TLSClientSession.swift — Pure sans-I/O RFC 8446 TLS 1.3 client protocol state machine.
+// Supports X25519MLKEM768 (0x11EC) hybrid post-quantum & X25519/P-256/P-384 ECDHE,
+// zero-allocation MutableSpan record sealing/opening, single-buffer borrowed TLSOutput,
+// external capability suspension (verifyPeerTrust), and RFC 8446 NewSessionTicket resumption.
 // Zero sockets, zero file I/O, zero Apple frameworks, zero unsafe.
-// Driven over any byte transport (POSIX TCP, QUIC, kqueue/io_uring, or in-memory test harness).
 
 public import CryptoCore
 public import CryptoX509
+public import TLSTypes
 
 /// Pure sans-I/O RFC 8446 TLS 1.3 client state machine (`~Copyable`).
-///
-/// `TLSClientSession` owns all handshake transcripts, ephemeral keypairs, AEAD traffic states,
-/// and record framing buffers without performing any network I/O itself. Callers drive the
-/// session by draining queued outbound ciphertext (``drainOutbound(into:)``), feeding received
-/// wire bytes (``feedInbound(_:)``), and stepping through decoded events (``step()``).
-///
-/// All ephemeral private keys, handshake traffic secrets, and application traffic keys are stored
-/// in `~Copyable` zeroizing containers and automatically wiped via `memset_s` when the session
-/// transitions, errors, or is dropped.
 public struct TLSClientSession: ~Copyable {
     /// Immutable session configuration.
     public let configuration: TLSConfiguration
@@ -42,20 +36,26 @@ public struct TLSClientSession: ~Copyable {
     private var x25519Private: Curve25519.KeyAgreement.PrivateKey?
     private var p256Private: P256.KeyAgreement.PrivateKey? = nil
     private var p384Private: P384.KeyAgreement.PrivateKey? = nil
+    private var pqHybridPrivate: X25519MLKEM768.ClientPrivateKey? = nil
     private var activeGroup: TLSKeyExchangeGroup = .x25519
-    private var negotiatedSuite: TLS13CipherSuite = .chacha20Poly1305SHA256
+    private var negotiatedSuite: TLSCipherSuite = .aes128GCMSHA256
     private var negotiatedALPN: String? = nil
     private var serverCerts: [X509Certificate] = []
+    private var pendingCertFullMsg: [UInt8] = []
+    private var pendingCapabilityToken: TLSCapabilityToken? = nil
+    private var nextTokenCounter: UInt64 = 1
     private var transcript = TLS13Transcript()
 
     // Zeroizing secret & traffic states (auto-wiped via SymmetricKey.deinit on drop)
     private var handshakeSecret: SymmetricKey? = nil
     private var clientHSSecret: SymmetricKey? = nil
     private var serverHSSecret: SymmetricKey? = nil
+    private var resumptionMasterSecret: SymmetricKey? = nil
     private var clientHS: TLS13TrafficState? = nil
     private var serverHS: TLS13TrafficState? = nil
     private var clientApp: TLS13TrafficState? = nil
     private var serverApp: TLS13TrafficState? = nil
+    private var pendingResumptionTicket: TLSResumptionTicket? = nil
 
     // RFC 8446 §4.1.3 HelloRetryRequest magic random value
     private static let hrrRandom: InlineArray<32, UInt8> = [
@@ -75,12 +75,20 @@ public struct TLSClientSession: ~Copyable {
         self.legacySessionID = sid
         self.x25519Private = consume xPriv
 
+        var pqShare: [UInt8]? = nil
+        if configuration.enablePostQuantumHybrid {
+            let pqPriv = X25519MLKEM768.ClientPrivateKey()
+            pqShare = pqPriv.clientKeyShare
+            self.pqHybridPrivate = consume pqPriv
+        }
+
         let chHandshake = Self.buildClientHello(
             configuration: configuration,
             clientRandom: cr,
             sessionID: sid,
-            keyShareGroup: .x25519,
-            keySharePublicKey: xPub.span
+            primaryGroup: .x25519,
+            primaryPublicKey: xPub.span,
+            hybridPQShare: pqShare
         )
         self.transcript.update(chHandshake.span)
         Self.appendPlaintextRecord(contentType: 0x16, payload: chHandshake.span, into: &self.outboundBuffer)
@@ -88,13 +96,9 @@ public struct TLSClientSession: ~Copyable {
 
     // MARK: - Outbound Buffer Draining
 
-    /// Number of unsent wire bytes currently buffered for the transport.
     public var pendingOutboundCount: Int { outboundBuffer.count &- outboundOffset }
-
-    /// Whether outbound wire bytes are waiting to be transmitted.
     public var hasPendingOutbound: Bool { outboundOffset < outboundBuffer.count }
 
-    /// Appends all pending outbound wire bytes into `out` and clears the outbound queue.
     @discardableResult
     public mutating func drainOutbound(into out: inout [UInt8]) -> Int {
         let avail = pendingOutboundCount
@@ -108,7 +112,7 @@ public struct TLSClientSession: ~Copyable {
         return avail
     }
 
-    /// Copies up to `out.freeCapacity` pending outbound wire bytes directly into an `OutputSpan<UInt8>` with zero extra allocation.
+    /// Copies up to `out.freeCapacity` pending outbound wire bytes directly into an `OutputSpan<UInt8>`.
     @discardableResult
     public mutating func drainOutbound(into out: inout OutputSpan<UInt8>) -> Int {
         let avail = pendingOutboundCount
@@ -125,9 +129,13 @@ public struct TLSClientSession: ~Copyable {
         return take
     }
 
-    // MARK: - Inbound Feeding & Stepping
+    /// Takes the most recently received RFC 8446 `NewSessionTicket` + PSK exactly once.
+    public mutating func takeResumptionTicket() -> TLSResumptionTicket? {
+        pendingResumptionTicket.take()
+    }
 
-    /// Appends raw wire bytes received from the underlying transport into the session's inbound buffer.
+    // MARK: - Inbound Feeding, Stepping, Resuming & Single-Buffer TLSOutput
+
     public mutating func feedInbound(_ bytes: borrowing Span<UInt8>) {
         guard bytes.count > 0 else { return }
         compactInboundIfNeeded()
@@ -137,16 +145,71 @@ public struct TLSClientSession: ~Copyable {
         }
     }
 
-    /// Convenience helper combining ``feedInbound(_:)`` and a single ``step()``.
     public mutating func feedAndStep(_ bytes: borrowing Span<UInt8>) throws(TLS13Error) -> TLSInboundEvent {
         feedInbound(bytes)
         return try step()
     }
 
+    /// Feeds `bytes` and drains all available progress/application data into a single-buffer borrowed ``TLSOutput``.
+    public mutating func processInbound(_ bytes: borrowing Span<UInt8>) throws(TLS13Error) -> TLSOutput {
+        feedInbound(bytes)
+        var storage: [UInt8] = []
+        var outboundRanges: [Range<Int>] = []
+        var appRanges: [Range<Int>] = []
+        var completed = false
+        var closed = false
+
+        while true {
+            let ev = try step()
+            if hasPendingOutbound {
+                let start = storage.count
+                drainOutbound(into: &storage)
+                outboundRanges.append(start..<storage.count)
+            }
+            switch ev {
+            case .needMoreData:
+                return TLSOutput(storage: storage, outboundRanges: outboundRanges, appRanges: appRanges, handshakeComplete: completed, peerClosed: closed)
+            case .handshakeProgress:
+                continue
+            case .capabilityRequired:
+                return TLSOutput(storage: storage, outboundRanges: outboundRanges, appRanges: appRanges, handshakeComplete: completed, peerClosed: closed)
+            case .handshakeComplete:
+                completed = true
+            case .applicationData(let pt):
+                let start = storage.count
+                storage += pt
+                appRanges.append(start..<storage.count)
+            case .closeNotify:
+                closed = true
+                return TLSOutput(storage: storage, outboundRanges: outboundRanges, appRanges: appRanges, handshakeComplete: completed, peerClosed: closed)
+            }
+        }
+    }
+
+    /// Resumes a handshake transition suspended at `.capabilityRequired(.verifyPeerTrust(...))`.
+    public mutating func resume(_ response: TLSCapabilityResponse) throws(TLS13Error) -> TLSInboundEvent {
+        guard state == .awaitingPeerTrustCapability, let expectedToken = pendingCapabilityToken else {
+            throw .invalidState
+        }
+        switch response {
+        case .peerTrust(let token, let result):
+            guard token == expectedToken else { throw .invalidCapabilityToken }
+            pendingCapabilityToken = nil
+            lastTrustResult = result
+            guard result.isTrusted else {
+                failSession()
+                throw .certificateVerificationFailed
+            }
+            transcript.update(pendingCertFullMsg.span)
+            pendingCertFullMsg.removeAll(keepingCapacity: false)
+            state = .awaitingCertificateVerify
+            return .handshakeProgress
+        case .signature:
+            throw .invalidState
+        }
+    }
+
     /// Advances the TLS 1.3 state machine by processing the next complete record or buffered handshake message.
-    ///
-    /// Call repeatedly in a loop until `.needMoreData` or `.closeNotify` is returned, flushing any newly queued
-    /// outbound bytes whenever ``hasPendingOutbound`` becomes `true`.
     public mutating func step() throws(TLS13Error) -> TLSInboundEvent {
         do {
             return try stepInternal()
@@ -162,6 +225,8 @@ public struct TLSClientSession: ~Copyable {
             return .closeNotify
         case .failed:
             throw .invalidState
+        case .awaitingPeerTrustCapability:
+            return .needMoreData
         case .awaitingServerHello, .awaitingHelloRetryServerHello:
             return try stepServerHello()
         case .awaitingEncryptedExtensions, .awaitingCertificate, .awaitingCertificateVerify, .awaitingServerFinished:
@@ -171,10 +236,76 @@ public struct TLSClientSession: ~Copyable {
         }
     }
 
-    // MARK: - Outbound Application Data, KeyUpdate & Close
+    // MARK: - Zero-Allocation Caller-Owned Application Data APIs
 
-    /// Encrypts `plaintext` into one or more RFC 8446 `TLSCiphertext` records (`<= 16384` bytes each)
-    /// and queues them in the outbound buffer.
+    /// Zero-allocation seal of a single application-data chunk (`<= 16384` bytes) directly into caller-owned `output`.
+    /// Use ``TLSRecordSizing/encryptedApplicationRecordByteCount(plaintextByteCount:)`` to size `output`.
+    public mutating func sealApplicationData(
+        _ plaintext: borrowing Span<UInt8>,
+        into output: inout MutableSpan<UInt8>
+    ) throws(TLS13Error) -> Int {
+        guard state == .connected else { throw .invalidState }
+        guard var st = clientApp.take() else { throw .invalidState }
+        let n = try st.sealRecord(contentType: 0x17, plaintext: plaintext, into: &output)
+        clientApp = consume st
+        return n
+    }
+
+    /// Zero-allocation decrypt of one complete framed `TLSCiphertext` application record directly into caller-owned `output`.
+    /// Returns the number of decrypted application-data bytes (or `0` for post-handshake records).
+    public mutating func openApplicationRecord(
+        _ record: borrowing Span<UInt8>,
+        into output: inout MutableSpan<UInt8>
+    ) throws(TLS13Error) -> Int {
+        guard state == .connected else { throw .invalidState }
+        guard record.count >= 5 else { throw .handshakeProtocolError }
+        let recType = record[0]
+        let recLen = (Int(record[3]) &<< 8) | Int(record[4])
+        guard recLen == record.count &- 5 else { throw .handshakeProtocolError }
+        if recType == 0x14 { return 0 }
+        if recType == 0x15 {
+            if recLen >= 2 && record[6] == 0 { state = .closed; wipeAllSecrets(); return 0 }
+            throw .alert(level: recLen >= 1 ? record[5] : 2, code: recLen >= 2 ? record[6] : 0)
+        }
+        guard recType == 0x17 else { throw .handshakeProtocolError }
+
+        let aad5 = record.extracting(0..<5)
+        let payload = record.extracting(5..<record.count)
+        guard var st = serverApp.take() else { throw .invalidState }
+        let (innerType, byteCount) = try st.openRecord(aad5: aad5, payload: payload, into: &output)
+        serverApp = consume st
+
+        switch innerType {
+        case 0x17:
+            return byteCount
+        case 0x16:
+            try handlePostHandshake(output.span.extracting(first: byteCount))
+            return 0
+        case 0x15:
+            if byteCount >= 2 && output[1] == 0 {
+                state = .closed
+                wipeAllSecrets()
+                return 0
+            }
+            throw .alert(level: byteCount >= 1 ? output[0] : 2, code: byteCount >= 2 ? output[1] : 0)
+        default:
+            throw .handshakeProtocolError
+        }
+    }
+
+    /// Zero-allocation `close_notify` record emission directly into caller-owned `output` (`count >= 24`).
+    public mutating func sealCloseNotify(into output: inout MutableSpan<UInt8>) throws(TLS13Error) -> Int {
+        guard state == .connected, var st = clientApp.take() else { throw .invalidState }
+        let alert: InlineArray<2, UInt8> = [0x01, 0x00]
+        let n = try st.sealRecord(contentType: 0x15, plaintext: alert.span, into: &output)
+        st.wipe()
+        state = .closed
+        wipeAllSecrets()
+        return n
+    }
+
+    // MARK: - Buffered Application Data, KeyUpdate & Close
+
     public mutating func writeApplicationData(_ plaintext: borrowing Span<UInt8>) throws(TLS13Error) {
         guard state == .connected else { throw .invalidState }
         let maxChunk = TLS13TrafficState.maxPlaintextLength
@@ -188,7 +319,6 @@ public struct TLSClientSession: ~Copyable {
         }
     }
 
-    /// Queues an RFC 8446 §4.6.3 `KeyUpdate` handshake message and immediately rotates the client's application traffic keys.
     public mutating func initiateKeyUpdate(requestPeerUpdate: Bool = false) throws(TLS13Error) {
         guard state == .connected else { throw .invalidState }
         let msg: InlineArray<5, UInt8> = [0x18, 0x00, 0x00, 0x01, requestPeerUpdate ? 0x01 : 0x00]
@@ -197,7 +327,6 @@ public struct TLSClientSession: ~Copyable {
         updateClientAppKeys()
     }
 
-    /// Queues an encrypted `close_notify` alert (if connected), marks the session closed, and wipes all keys.
     public mutating func queueCloseNotify() {
         if state == .connected {
             let alert: InlineArray<2, UInt8> = [0x01, 0x00]
@@ -245,6 +374,10 @@ public struct TLSClientSession: ~Copyable {
                         let kp = P384.KeyAgreement.PrivateKey()
                         nextPubBytes = kp.publicKeySEC1
                         p384Private = consume kp
+                    case .x25519MLKEM768:
+                        let kp = X25519MLKEM768.ClientPrivateKey()
+                        nextPubBytes = kp.clientKeyShare
+                        pqHybridPrivate = consume kp
                     }
 
                     let pubConst = nextPubBytes
@@ -252,8 +385,9 @@ public struct TLSClientSession: ~Copyable {
                         configuration: configuration,
                         clientRandom: clientRandom,
                         sessionID: legacySessionID,
-                        keyShareGroup: requestedGroup,
-                        keySharePublicKey: pubConst.span,
+                        primaryGroup: requestedGroup,
+                        primaryPublicKey: pubConst.span,
+                        hybridPQShare: nil,
                         cookie: parsedSH.cookie
                     )
                     transcript.update(ch2.span)
@@ -270,17 +404,22 @@ public struct TLSClientSession: ~Copyable {
                 transcript.update(msg.fullMessage.span)
                 let suite = parsedSH.cipherSuite
                 guard configuration.cipherSuites.contains(suite) else { throw .unsupportedCipherSuite }
+                guard let selectedGrp = TLSKeyExchangeGroup(rawValue: parsedSH.selectedGroup) else {
+                    throw .handshakeProtocolError
+                }
+                activeGroup = selectedGrp
                 negotiatedSuite = suite
                 transcript.usesSHA384 = suite.usesSHA384
 
                 let sharedSecret = try computeSharedSecret(
-                    serverGroupRaw: parsedSH.selectedGroup,
+                    serverGroup: selectedGrp,
                     serverKeyShare: parsedSH.serverKeyShare.span
                 )
-                // Destroy all ephemeral private keys immediately after ECDHE
+                // Destroy all ephemeral private keys immediately after key agreement
                 x25519Private = nil
                 p256Private = nil
                 p384Private = nil
+                pqHybridPrivate = nil
 
                 let hashLen = suite.hashLength
                 let zeros = [UInt8](repeating: 0, count: hashLen)
@@ -326,9 +465,9 @@ public struct TLSClientSession: ~Copyable {
             guard let rec = try popRawRecord(maxBodyLen: TLS13TrafficState.maxPlaintextLength) else {
                 return .needMoreData
             }
-            if rec.contentType == 0x14 { continue } // ignore middlebox CCS
+            if rec.contentType == 0x14 { continue }
             if rec.contentType == 0x15 {
-                throw .serverAlert(level: rec.body.first ?? 2, description: rec.body.count > 1 ? rec.body[1] : 0)
+                throw .alert(level: rec.body.first ?? 2, code: rec.body.count > 1 ? rec.body[1] : 0)
             }
             guard rec.contentType == 0x16 else { throw .handshakeProtocolError }
             plaintextHSBuffer += rec.body
@@ -346,7 +485,7 @@ public struct TLSClientSession: ~Copyable {
                     state = .awaitingCertificate
                     return .handshakeProgress
 
-                case 0x0D: // CertificateRequest (optional; update transcript)
+                case 0x0D: // CertificateRequest
                     guard state == .awaitingCertificate else { throw .handshakeProtocolError }
                     transcript.update(msg.fullMessage.span)
                     return .handshakeProgress
@@ -354,12 +493,20 @@ public struct TLSClientSession: ~Copyable {
                 case 0x0B: // Certificate
                     guard state == .awaitingCertificate else { throw .handshakeProtocolError }
                     let certs = try Self.parseCertificateMessage(msg.body.span)
+                    self.serverCerts = certs
+                    if configuration.deferTrustEvaluation {
+                        let tok = TLSCapabilityToken(nextTokenCounter)
+                        nextTokenCounter &+= 1
+                        pendingCapabilityToken = tok
+                        pendingCertFullMsg = msg.fullMessage
+                        state = .awaitingPeerTrustCapability
+                        return .capabilityRequired(.verifyPeerTrust(token: tok, hostname: configuration.hostname, certificates: certs))
+                    }
                     let eval = configuration.trustStore.evaluate(certs, policy: configuration.trustPolicy)
                     self.lastTrustResult = eval
                     guard eval.isTrusted else {
                         throw .certificateVerificationFailed
                     }
-                    self.serverCerts = certs
                     transcript.update(msg.fullMessage.span)
                     state = .awaitingCertificateVerify
                     return .handshakeProgress
@@ -455,6 +602,17 @@ public struct TLSClientSession: ~Copyable {
                         for i in 0..<clientVerify.count { out.append(clientVerify[i]) }
                     }
 
+                    // Update transcript with Client Finished to derive resumption_master_secret
+                    transcript.update(clientFinMsg.span)
+                    let clientFinHash = transcript.currentHash()
+                    let resMaster = TLS13KeySchedule.deriveSecret(
+                        usesSHA384: suite.usesSHA384,
+                        secret: masterSecret,
+                        label: "res master",
+                        transcriptHash: clientFinHash.span
+                    )
+                    self.resumptionMasterSecret = consume resMaster
+
                     if configuration.sendMiddleboxCCS {
                         let ccs: InlineArray<1, UInt8> = [0x01]
                         Self.appendPlaintextRecord(contentType: 0x14, payload: ccs.span, into: &outboundBuffer)
@@ -468,8 +626,8 @@ public struct TLSClientSession: ~Copyable {
                     serverHS = nil
 
                     // Install application traffic states
-                    clientApp = TLS13TrafficState(suite: suite, secret: cAppSecret)
-                    serverApp = TLS13TrafficState(suite: suite, secret: sAppSecret)
+                    clientApp = TLS13TrafficState(suite: suite, secret: consume cAppSecret)
+                    serverApp = TLS13TrafficState(suite: suite, secret: consume sAppSecret)
 
                     let info = TLSConnectionInfo(
                         cipherSuite: suite,
@@ -490,15 +648,15 @@ public struct TLSClientSession: ~Copyable {
             guard let rec = try popRawRecord(maxBodyLen: TLS13TrafficState.maxCiphertextPayloadLength) else {
                 return .needMoreData
             }
-            if rec.contentType == 0x14 { continue } // ignore middlebox CCS
+            if rec.contentType == 0x14 { continue }
             if rec.contentType == 0x15 {
-                throw .serverAlert(level: rec.body.first ?? 2, description: rec.body.count > 1 ? rec.body[1] : 0)
+                throw .alert(level: rec.body.first ?? 2, code: rec.body.count > 1 ? rec.body[1] : 0)
             }
             guard rec.contentType == 0x17 else { throw .handshakeProtocolError }
 
             let (innerType, pt) = try openServerHS(aad5: rec.header.span, payload: rec.body.span)
             if innerType == 0x15 {
-                throw .serverAlert(level: pt.first ?? 2, description: pt.count > 1 ? pt[1] : 0)
+                throw .alert(level: pt.first ?? 2, code: pt.count > 1 ? pt[1] : 0)
             }
             guard innerType == 0x16 else { throw .handshakeProtocolError }
             decryptedHSBuffer += pt
@@ -510,30 +668,30 @@ public struct TLSClientSession: ~Copyable {
             guard let rec = try popRawRecord(maxBodyLen: TLS13TrafficState.maxCiphertextPayloadLength) else {
                 return .needMoreData
             }
-            if rec.contentType == 0x14 { continue } // ignore late CCS
+            if rec.contentType == 0x14 { continue }
             if rec.contentType == 0x15 {
                 if rec.body.count >= 2 && rec.body[1] == 0 {
                     state = .closed
                     wipeAllSecrets()
                     return .closeNotify
                 }
-                throw .serverAlert(level: rec.body.first ?? 2, description: rec.body.count > 1 ? rec.body[1] : 0)
+                throw .alert(level: rec.body.first ?? 2, code: rec.body.count > 1 ? rec.body[1] : 0)
             }
             guard rec.contentType == 0x17 else { throw .handshakeProtocolError }
 
             let (innerType, pt) = try openServerApp(aad5: rec.header.span, payload: rec.body.span)
             switch innerType {
-            case 0x17: // Application Data
+            case 0x17:
                 if !pt.isEmpty { return .applicationData(pt) }
-            case 0x16: // Post-handshake message (NewSessionTicket / KeyUpdate)
+            case 0x16:
                 try handlePostHandshake(pt.span)
-            case 0x15: // Encrypted Alert
+            case 0x15:
                 if pt.count >= 2 && pt[1] == 0 {
                     state = .closed
                     wipeAllSecrets()
                     return .closeNotify
                 }
-                throw .serverAlert(level: pt.first ?? 2, description: pt.count > 1 ? pt[1] : 0)
+                throw .alert(level: pt.first ?? 2, code: pt.count > 1 ? pt[1] : 0)
             default:
                 throw .handshakeProtocolError
             }
@@ -546,8 +704,10 @@ public struct TLSClientSession: ~Copyable {
             let msgType = bytes[pos]
             let msgLen = (Int(bytes[pos &+ 1]) &<< 16) | (Int(bytes[pos &+ 2]) &<< 8) | Int(bytes[pos &+ 3])
             guard pos &+ 4 &+ msgLen <= bytes.count else { break }
+            let body = bytes.extracting((pos &+ 4)..<(pos &+ 4 &+ msgLen))
+
             if msgType == 0x18 && msgLen == 1 { // KeyUpdate (RFC 8446 §4.6.3)
-                let req = bytes[pos &+ 4]
+                let req = body[0]
                 guard req == 0 || req == 1 else { throw .handshakeProtocolError }
                 updateServerAppKeys()
                 if req == 1 {
@@ -555,6 +715,36 @@ public struct TLSClientSession: ~Copyable {
                     let rec = try sealClientApp(contentType: 0x16, plaintext: reply.span)
                     outboundBuffer += rec
                     updateClientAppKeys()
+                }
+            } else if msgType == 0x04 && body.count >= 13 { // NewSessionTicket (RFC 8446 §4.6.1)
+                let lifetime = (UInt32(body[0]) &<< 24) | (UInt32(body[1]) &<< 16) | (UInt32(body[2]) &<< 8) | UInt32(body[3])
+                let ageAdd = (UInt32(body[4]) &<< 24) | (UInt32(body[5]) &<< 16) | (UInt32(body[6]) &<< 8) | UInt32(body[7])
+                let nonceLen = Int(body[8])
+                let ticketLenOff = 9 &+ nonceLen
+                if ticketLenOff &+ 2 <= body.count {
+                    let ticketLen = (Int(body[ticketLenOff]) &<< 8) | Int(body[ticketLenOff &+ 1])
+                    let ticketStart = ticketLenOff &+ 2
+                    if ticketStart &+ ticketLen <= body.count, let resMaster = resumptionMasterSecret.take() {
+                        let nonceSpan = body.extracting(9..<ticketLenOff)
+                        let psk = TLS13KeySchedule.hkdfExpandLabel(
+                            usesSHA384: negotiatedSuite.usesSHA384,
+                            secret: resMaster,
+                            label: "resumption",
+                            context: nonceSpan,
+                            length: negotiatedSuite.hashLength
+                        )
+                        resumptionMasterSecret = consume resMaster
+                        let ticketBytes = [UInt8](capacity: ticketLen) { out in
+                            for i in 0..<ticketLen { out.append(body[ticketStart &+ i]) }
+                        }
+                        pendingResumptionTicket = TLSResumptionTicket(
+                            cipherSuite: negotiatedSuite,
+                            ticketLifetime: lifetime,
+                            ticketAgeAdd: ageAdd,
+                            ticket: ticketBytes,
+                            psk: consume psk
+                        )
+                    }
                 }
             }
             pos &+= 4 &+ msgLen
@@ -598,33 +788,26 @@ public struct TLSClientSession: ~Copyable {
         }
     }
 
-    private mutating func computeSharedSecret(serverGroupRaw: UInt16, serverKeyShare: borrowing Span<UInt8>) throws(TLS13Error) -> SharedSecret {
-        switch (serverGroupRaw, activeGroup) {
-        case (TLSKeyExchangeGroup.x25519.rawValue, .x25519):
+    private mutating func computeSharedSecret(serverGroup: TLSKeyExchangeGroup, serverKeyShare: borrowing Span<UInt8>) throws(TLS13Error) -> SharedSecret {
+        switch serverGroup {
+        case .x25519:
             guard let priv = x25519Private.take(),
                   let serverPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: serverKeyShare)
             else { throw .handshakeProtocolError }
-            do {
-                return try priv.sharedSecretFromKeyAgreement(with: serverPub)
-            } catch {
-                throw .handshakeProtocolError
-            }
-        case (TLSKeyExchangeGroup.secp256r1.rawValue, .secp256r1):
+            do { return try priv.sharedSecretFromKeyAgreement(with: serverPub) }
+            catch { throw .handshakeProtocolError }
+        case .secp256r1:
             guard let priv = p256Private.take() else { throw .handshakeProtocolError }
-            do {
-                return try priv.sharedSecret(withPeerSEC1: serverKeyShare)
-            } catch {
-                throw .handshakeProtocolError
-            }
-        case (TLSKeyExchangeGroup.secp384r1.rawValue, .secp384r1):
+            do { return try priv.sharedSecret(withPeerSEC1: serverKeyShare) }
+            catch { throw .handshakeProtocolError }
+        case .secp384r1:
             guard let priv = p384Private.take() else { throw .handshakeProtocolError }
-            do {
-                return try priv.sharedSecret(withPeerSEC1: serverKeyShare)
-            } catch {
-                throw .handshakeProtocolError
-            }
-        default:
-            throw .handshakeProtocolError
+            do { return try priv.sharedSecret(withPeerSEC1: serverKeyShare) }
+            catch { throw .handshakeProtocolError }
+        case .x25519MLKEM768:
+            guard let priv = pqHybridPrivate.take() else { throw .handshakeProtocolError }
+            do { return try priv.sharedSecret(serverKeyShare: serverKeyShare) }
+            catch { throw .handshakeProtocolError }
         }
     }
 
@@ -637,13 +820,16 @@ public struct TLSClientSession: ~Copyable {
         x25519Private = nil
         p256Private = nil
         p384Private = nil
+        pqHybridPrivate = nil
         handshakeSecret = nil
         clientHSSecret = nil
         serverHSSecret = nil
+        resumptionMasterSecret = nil
         clientHS = nil
         serverHS = nil
         clientApp = nil
         serverApp = nil
+        pendingResumptionTicket = nil
     }
 
     // MARK: - Record & Handshake Framing Helpers
@@ -695,7 +881,7 @@ public struct TLSClientSession: ~Copyable {
         let fullMessage: [UInt8]
     }
 
-    private static func cloneKey(_ key: borrowing SymmetricKey) -> SymmetricKey {
+    static func cloneKey(_ key: borrowing SymmetricKey) -> SymmetricKey {
         SymmetricKey(data: key.span)
     }
 
@@ -710,7 +896,7 @@ public struct TLSClientSession: ~Copyable {
         return HandshakeMessage(msgType: msgType, body: body, fullMessage: full)
     }
 
-    private static func appendPlaintextRecord(contentType: UInt8, payload: borrowing Span<UInt8>, into out: inout [UInt8]) {
+    static func appendPlaintextRecord(contentType: UInt8, payload: borrowing Span<UInt8>, into out: inout [UInt8]) {
         out.reserveCapacity(out.count &+ 5 &+ payload.count)
         out.append(contentType)
         out.append(0x03)
@@ -720,7 +906,7 @@ public struct TLSClientSession: ~Copyable {
         for i in 0..<payload.count { out.append(payload[i]) }
     }
 
-    private static func appendU16(_ v: UInt16, to out: inout [UInt8]) {
+    static func appendU16(_ v: UInt16, to out: inout [UInt8]) {
         out.append(UInt8((v >> 8) & 0xFF))
         out.append(UInt8(v & 0xFF))
     }
@@ -729,13 +915,14 @@ public struct TLSClientSession: ~Copyable {
         configuration: TLSConfiguration,
         clientRandom: [UInt8],
         sessionID: [UInt8],
-        keyShareGroup: TLSKeyExchangeGroup,
-        keySharePublicKey: borrowing Span<UInt8>,
+        primaryGroup: TLSKeyExchangeGroup,
+        primaryPublicKey: borrowing Span<UInt8>,
+        hybridPQShare: [UInt8]? = nil,
         cookie: [UInt8]? = nil
     ) -> [UInt8] {
         var body: [UInt8] = []
-        body.reserveCapacity(384)
-        body.append(0x03); body.append(0x03) // legacy_version = TLS 1.2
+        body.reserveCapacity(hybridPQShare != nil ? 1700 : 384)
+        body.append(0x03); body.append(0x03)
         body += clientRandom
         body.append(UInt8(sessionID.count))
         body += sessionID
@@ -744,11 +931,11 @@ public struct TLSClientSession: ~Copyable {
         for suite in configuration.cipherSuites {
             appendU16(suite.rawValue, to: &body)
         }
-        body.append(0x01); body.append(0x00) // legacy_compression_methods = [0]
+        body.append(0x01); body.append(0x00)
 
         var exts: [UInt8] = []
 
-        // 1. SNI (server_name = 0x0000)
+        // 1. SNI (0x0000)
         if !configuration.hostname.isEmpty {
             let hostBytes = [UInt8](configuration.hostname.utf8)
             appendU16(0x0000, to: &exts)
@@ -759,41 +946,42 @@ public struct TLSClientSession: ~Copyable {
             exts += hostBytes
         }
 
-        // 2. supported_versions (0x002B): [0x0304] (TLS 1.3 only)
+        // 2. supported_versions (0x002B): [0x0304]
         appendU16(0x002B, to: &exts)
         appendU16(3, to: &exts)
         exts.append(2)
         appendU16(0x0304, to: &exts)
 
-        // 3. supported_groups (0x000A): [x25519, secp256r1, secp384r1]
+        // 3. supported_groups (0x000A)
+        var groups: [TLSKeyExchangeGroup] = []
+        if configuration.enablePostQuantumHybrid {
+            groups.append(.x25519MLKEM768)
+        }
+        groups.append(.x25519)
+        groups.append(.secp256r1)
+        groups.append(.secp384r1)
         appendU16(0x000A, to: &exts)
-        appendU16(8, to: &exts)
-        appendU16(6, to: &exts)
-        appendU16(TLSKeyExchangeGroup.x25519.rawValue, to: &exts)
-        appendU16(TLSKeyExchangeGroup.secp256r1.rawValue, to: &exts)
-        appendU16(TLSKeyExchangeGroup.secp384r1.rawValue, to: &exts)
+        appendU16(UInt16(2 &+ groups.count &* 2), to: &exts)
+        appendU16(UInt16(groups.count &* 2), to: &exts)
+        for g in groups { appendU16(g.rawValue, to: &exts) }
 
-        // 4. key_share (0x0033)
-        let ksEntryLen = 4 &+ keySharePublicKey.count
+        // 4. key_share (0x0033): optional X25519MLKEM768 + primary key share
+        var ksEntries: [UInt8] = []
+        if let pq = hybridPQShare {
+            appendU16(TLSKeyExchangeGroup.x25519MLKEM768.rawValue, to: &ksEntries)
+            appendU16(UInt16(pq.count), to: &ksEntries)
+            ksEntries += pq
+        }
+        appendU16(primaryGroup.rawValue, to: &ksEntries)
+        appendU16(UInt16(primaryPublicKey.count), to: &ksEntries)
+        for i in 0..<primaryPublicKey.count { ksEntries.append(primaryPublicKey[i]) }
         appendU16(0x0033, to: &exts)
-        appendU16(UInt16(2 &+ ksEntryLen), to: &exts)
-        appendU16(UInt16(ksEntryLen), to: &exts)
-        appendU16(keyShareGroup.rawValue, to: &exts)
-        appendU16(UInt16(keySharePublicKey.count), to: &exts)
-        for i in 0..<keySharePublicKey.count { exts.append(keySharePublicKey[i]) }
+        appendU16(UInt16(2 &+ ksEntries.count), to: &exts)
+        appendU16(UInt16(ksEntries.count), to: &exts)
+        exts += ksEntries
 
         // 5. signature_algorithms (0x000D)
-        let sigAlgs: [UInt16] = [
-            0x0403, // ecdsa_secp256r1_sha256
-            0x0503, // ecdsa_secp384r1_sha384
-            0x0807, // ed25519
-            0x0804, // rsa_pss_rsae_sha256
-            0x0805, // rsa_pss_rsae_sha384
-            0x0806, // rsa_pss_rsae_sha512
-            0x0401, // rsa_pkcs1_sha256
-            0x0501, // rsa_pkcs1_sha384
-            0x0601, // rsa_pkcs1_sha512
-        ]
+        let sigAlgs: [UInt16] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
         appendU16(0x000D, to: &exts)
         appendU16(UInt16(2 &+ sigAlgs.count &* 2), to: &exts)
         appendU16(UInt16(sigAlgs.count &* 2), to: &exts)
@@ -839,7 +1027,7 @@ public struct TLSClientSession: ~Copyable {
 
     private struct ParsedServerHello {
         let isHelloRetryRequest: Bool
-        let cipherSuite: TLS13CipherSuite
+        let cipherSuite: TLSCipherSuite
         let selectedGroup: UInt16
         let serverKeyShare: [UInt8]
         let cookie: [UInt8]?
@@ -854,7 +1042,7 @@ public struct TLSClientSession: ~Copyable {
         var pos = 35 &+ sessLen
         guard pos &+ 5 <= b.count else { throw .handshakeProtocolError }
         let csRaw = (UInt16(b[pos]) &<< 8) | UInt16(b[pos &+ 1])
-        guard let suite = TLS13CipherSuite(rawValue: csRaw) else { throw .unsupportedCipherSuite }
+        guard let suite = TLSCipherSuite(rawValue: csRaw) else { throw .unsupportedCipherSuite }
         pos &+= 3
 
         let extTotal = (Int(b[pos]) &<< 8) | Int(b[pos &+ 1])
