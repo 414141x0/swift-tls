@@ -1,5 +1,5 @@
 // QUICTLSSession.swift — Pure Embedded Swift RFC 9001 QUIC TLS 1.3 packet-protection key derivation
-// sharing the exact same `CryptoCore` + `TLSTypes` + `TLS13KeySchedule` engine as Stream TLS 1.3.
+// sharing the exact same `CryptoCore` + `TLSTypes` + `TLSKeySchedule` engine as Stream TLS 1.3.
 
 public import CryptoCore
 public import TLSTypes
@@ -31,21 +31,21 @@ public struct QUICPacketKeys: ~Copyable, Sendable {
         self.direction = direction
         self.cipherSuite = cipherSuite
         let empty = InlineArray<0, UInt8>(repeating: 0)
-        self.key = TLS13KeySchedule.hkdfExpandLabel(
+        self.key = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: cipherSuite.usesSHA384,
             secret: trafficSecret,
             label: "quic key",
             context: empty.span,
             length: cipherSuite.keyLength
         )
-        self.iv = TLS13KeySchedule.hkdfExpandLabel(
+        self.iv = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: cipherSuite.usesSHA384,
             secret: trafficSecret,
             label: "quic iv",
             context: empty.span,
             length: 12
         )
-        self.headerProtectionKey = TLS13KeySchedule.hkdfExpandLabel(
+        self.headerProtectionKey = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: cipherSuite.usesSHA384,
             secret: trafficSecret,
             label: "quic hp",
@@ -80,20 +80,20 @@ public enum QUICTLSKeySchedule {
         clientDestinationConnectionID dcid: borrowing Span<UInt8>,
         localRole: TLSRole
     ) -> QUICInitialKeyPair {
-        let initialSecret = TLS13KeySchedule.hkdfExtract(
+        let initialSecret = TLSKeySchedule.hkdfExtract(
             usesSHA384: false,
             salt: quicV1InitialSalt.span,
             ikm: dcid
         )
         let empty = InlineArray<0, UInt8>(repeating: 0)
-        let clientIn = TLS13KeySchedule.hkdfExpandLabel(
+        let clientIn = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: false,
             secret: initialSecret,
             label: "client in",
             context: empty.span,
             length: 32
         )
-        let serverIn = TLS13KeySchedule.hkdfExpandLabel(
+        let serverIn = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: false,
             secret: initialSecret,
             label: "server in",
@@ -113,7 +113,7 @@ public enum QUICTLSKeySchedule {
         cipherSuite: TLSCipherSuite
     ) -> SymmetricKey {
         let empty = InlineArray<0, UInt8>(repeating: 0)
-        return TLS13KeySchedule.hkdfExpandLabel(
+        return TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: cipherSuite.usesSHA384,
             secret: currentSecret,
             label: "quic ku",

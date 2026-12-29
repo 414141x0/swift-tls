@@ -1,4 +1,4 @@
-# ``TLS13Core``
+# ``TLSCore``
 
 Pure sans-I/O RFC 8446 TLS 1.3 (Client, Server, Hybrid Post-Quantum `X25519MLKEM768`, PSK `NewSessionTicket`, Capability Suspension) and RFC 9001 QUIC TLS key schedule in Embedded Swift with zero sockets, zero file I/O, zero Apple frameworks, and zero `unsafe` code.
 
@@ -28,4 +28,4 @@ Pure sans-I/O RFC 8446 TLS 1.3 (Client, Server, Hybrid Post-Quantum `X25519MLKEM
 - ``QUICSecretDirection``
 
 ### Errors
-- ``TLS13Error``
+- ``TLSError``

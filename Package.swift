@@ -1,9 +1,9 @@
 // swift-tools-version: 6.2
-// swift-tls13 — Pure Embedded Swift TLS 1.3 & QUIC TLS Stack
+// swift-tls — Pure Embedded Swift TLS 1.3 & QUIC TLS Stack
 // Layered into:
-//   - TLSTypes  (zero-dependency TLS protocol vocabulary shared by Stream TLS, DTLS, and QUIC)
-//   - TLS13Core (pure sans-I/O RFC 8446 Client + Server + Hybrid PQ + QUIC TLS: zero sockets/I/O)
-//   - TLS13     (POSIX TCP adapter + HTTP/1.1 client over TLS13Core, CTLSNet, ByteCodecs, SIMDKit)
+//   - TLSTypes (zero-dependency TLS protocol vocabulary shared by Stream TLS, DTLS, and QUIC)
+//   - TLSCore  (pure sans-I/O RFC 8446 Client + Server + Hybrid PQ + QUIC TLS: zero sockets/I/O)
+//   - TLS      (POSIX TCP adapter + HTTP/1.1 client over TLSCore, CTLSNet, ByteCodecs, SIMDKit)
 
 import Foundation
 import PackageDescription
@@ -19,13 +19,13 @@ let embeddedSettings: [SwiftSetting] = [
 ]
 
 let package = Package(
-    name: "swift-tls13",
+    name: "swift-tls",
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
         .library(name: "TLSTypes", targets: ["TLSTypes"]),
-        .library(name: "TLS13Core", targets: ["TLS13Core"]),
-        .library(name: "TLS13", targets: ["TLS13"]),
-        .executable(name: "TLS13LiveTest", targets: ["TLS13LiveTest"]),
+        .library(name: "TLSCore", targets: ["TLSCore"]),
+        .library(name: "TLS", targets: ["TLS"]),
+        .executable(name: "TLSLiveTest", targets: ["TLSLiveTest"]),
     ],
     dependencies: useLocalDeps ? [
         .package(path: "../swift-cryptography"),
@@ -47,7 +47,7 @@ let package = Package(
             swiftSettings: embeddedSettings
         ),
         .target(
-            name: "TLS13Core",
+            name: "TLSCore",
             dependencies: [
                 "TLSTypes",
                 .product(name: "CryptoCore", package: "swift-cryptography"),
@@ -56,10 +56,10 @@ let package = Package(
             swiftSettings: embeddedSettings
         ),
         .target(
-            name: "TLS13",
+            name: "TLS",
             dependencies: [
                 "TLSTypes",
-                "TLS13Core",
+                "TLSCore",
                 "CTLSNet",
                 .product(name: "CryptoX509", package: "swift-cryptography"),
                 .product(name: "ByteCodecs", package: "swift-cg"),
@@ -68,8 +68,8 @@ let package = Package(
             swiftSettings: embeddedSettings
         ),
         .executableTarget(
-            name: "TLS13LiveTest",
-            dependencies: ["TLSTypes", "TLS13Core", "TLS13"],
+            name: "TLSLiveTest",
+            dependencies: ["TLSTypes", "TLSCore", "TLS"],
             swiftSettings: embeddedSettings
         ),
     ]

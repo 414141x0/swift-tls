@@ -1,4 +1,4 @@
-// TLS13Types.swift — Pure sans-I/O RFC 8446 TLS 1.3 core types, record sizing contracts,
+// TLSCoreTypes.swift — Pure sans-I/O RFC 8446 TLS 1.3 core types, record sizing contracts,
 // single-buffer borrowed TLSOutput, capability suspension, resumption tickets, transcript,
 // key schedule, and zero-allocation AEAD record traffic state.
 
@@ -6,10 +6,10 @@ public import CryptoCore
 public import CryptoX509
 public import TLSTypes
 
-// MARK: - TLS13Error
+// MARK: - TLSError
 
 /// Typed error domain for RFC 8446 TLS 1.3 and HTTP/1.1 operations.
-public enum TLS13Error: Error, Equatable, Hashable, Sendable {
+public enum TLSError: Error, Equatable, Hashable, Sendable {
     case invalidURL
     case connectFailed
     case ioError
@@ -31,7 +31,7 @@ public enum TLS13Error: Error, Equatable, Hashable, Sendable {
     case tooManyRedirects
 
     /// Convenience constructor mapping a wire alert byte to a typed ``TLSAlert``.
-    public static func alert(level: UInt8, code: UInt8) -> TLS13Error {
+    public static func alert(level: UInt8, code: UInt8) -> TLSError {
         .serverAlert(level: level, alert: TLSAlert(rawValue: code) ?? .internalError, rawCode: code)
     }
 
@@ -75,7 +75,7 @@ public enum TLSRecordSizing {
     public static let closeNotifyRecordByteCount = recordHeaderByteCount + 2 + innerContentTypeByteCount + authenticationTagByteCount
 
     /// Exact encrypted record byte count needed to seal `plaintextByteCount` bytes of application data.
-    public static func encryptedApplicationRecordByteCount(plaintextByteCount: Int) throws(TLS13Error) -> Int {
+    public static func encryptedApplicationRecordByteCount(plaintextByteCount: Int) throws(TLSError) -> Int {
         guard plaintextByteCount >= 0, plaintextByteCount <= maximumApplicationDataByteCount else {
             throw .recordTooLarge
         }
@@ -83,7 +83,7 @@ public enum TLSRecordSizing {
     }
 
     /// Upper bound on decrypted plaintext bytes produced by opening a complete framed `record`.
-    public static func plaintextDestinationByteCount(forRecord record: borrowing Span<UInt8>) throws(TLS13Error) -> Int {
+    public static func plaintextDestinationByteCount(forRecord record: borrowing Span<UInt8>) throws(TLSError) -> Int {
         guard record.count >= recordHeaderByteCount else { throw .handshakeProtocolError }
         let declared = (Int(record[3]) &<< 8) | Int(record[4])
         guard declared == record.count &- recordHeaderByteCount else { throw .handshakeProtocolError }
@@ -320,7 +320,7 @@ public enum TLSInboundEvent: Sendable {
 // MARK: - Dual-Hash Handshake Transcript (SHA-256 + SHA-384)
 
 /// Maintains both SHA-256 and SHA-384 running transcripts until `ServerHello` selects the cipher suite.
-struct TLS13Transcript: Sendable {
+struct TLSTranscript: Sendable {
     private var sha256 = SHA256()
     private var sha384 = SHA384()
     var usesSHA384: Bool = false
@@ -372,7 +372,7 @@ struct TLS13Transcript: Sendable {
 
 // MARK: - RFC 8446 §7.1 Key Schedule Helpers (Zeroizing SymmetricKey Outputs)
 
-enum TLS13KeySchedule {
+enum TLSKeySchedule {
     static func hkdfExtract(usesSHA384: Bool, salt: borrowing Span<UInt8>, ikm: borrowing Span<UInt8>) -> SymmetricKey {
         if usesSHA384 {
             let d = HKDF<SHA384>.extract(inputKeyMaterial: ikm, salt: salt)
@@ -432,13 +432,14 @@ enum TLS13KeySchedule {
 
 /// Single-owner AEAD traffic state with automatic `memset_s` zeroization, reusable scratch buffer
 /// (0 per-record heap allocations on `sealInto`/`openInto`), and strict RFC 8446 §5.2–5.3 checks.
-struct TLS13TrafficState: ~Copyable {
+struct TLSTrafficState: ~Copyable {
     static let maxPlaintextLength = TLSRecordSizing.maximumApplicationDataByteCount
     static let maxCiphertextPayloadLength = TLSRecordSizing.maximumCiphertextByteCount
 
     let suite: TLSCipherSuite
     var trafficSecret: SymmetricKey
     var key: SymmetricKey
+    var preparedAES: AESGCM.PreparedKey?
     var iv: SymmetricKey
     var sequenceNumber: UInt64 = 0
     /// Reusable scratch buffer eliminating per-record mallocs on the zero-alloc `MutableSpan` hot path.
@@ -447,14 +448,22 @@ struct TLS13TrafficState: ~Copyable {
     init(suite: TLSCipherSuite, secret: consuming SymmetricKey) {
         self.suite = suite
         let empty = InlineArray<0, UInt8>(repeating: 0)
-        self.key = TLS13KeySchedule.hkdfExpandLabel(
+        let k = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: suite.usesSHA384,
             secret: secret,
             label: "key",
             context: empty.span,
             length: suite.keyLength
         )
-        self.iv = TLS13KeySchedule.hkdfExpandLabel(
+        let prep: AESGCM.PreparedKey?
+        if suite == .aes128GCMSHA256 || suite == .aes256GCMSHA384 {
+            prep = try? AESGCM.PreparedKey(key: k)
+        } else {
+            prep = nil
+        }
+        self.key = consume k
+        self.preparedAES = consume prep
+        self.iv = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: suite.usesSHA384,
             secret: secret,
             label: "iv",
@@ -468,21 +477,25 @@ struct TLS13TrafficState: ~Copyable {
     /// Rekeys traffic keys in place per RFC 8446 §7.2 (`KeyUpdate`).
     mutating func updateKeys() {
         let empty = InlineArray<0, UInt8>(repeating: 0)
-        let nextSecret = TLS13KeySchedule.hkdfExpandLabel(
+        let nextSecret = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: suite.usesSHA384,
             secret: trafficSecret,
             label: "traffic upd",
             context: empty.span,
             length: suite.hashLength
         )
-        key = TLS13KeySchedule.hkdfExpandLabel(
+        let nextKey = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: suite.usesSHA384,
             secret: nextSecret,
             label: "key",
             context: empty.span,
             length: suite.keyLength
         )
-        iv = TLS13KeySchedule.hkdfExpandLabel(
+        if suite == .aes128GCMSHA256 || suite == .aes256GCMSHA384 {
+            preparedAES = try? AESGCM.PreparedKey(key: nextKey)
+        }
+        key = consume nextKey
+        iv = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: suite.usesSHA384,
             secret: nextSecret,
             label: "iv",
@@ -508,7 +521,7 @@ struct TLS13TrafficState: ~Copyable {
         contentType: UInt8,
         plaintext: borrowing Span<UInt8>,
         into output: inout MutableSpan<UInt8>
-    ) throws(TLS13Error) -> Int {
+    ) throws(TLSError) -> Int {
         guard plaintext.count <= Self.maxPlaintextLength else { throw .recordTooLarge }
         let innerLen = plaintext.count &+ 1
         let totalLen = 5 &+ innerLen &+ 16
@@ -555,7 +568,12 @@ struct TLS13TrafficState: ~Copyable {
             case .chacha20Poly1305SHA256:
                 try ChaCha20Poly1305.seal(plaintext: innerSpan, into: &ctDest, tag: &tagDest, using: key.span, nonce: nonce.span, authenticating: aad.span)
             case .aes128GCMSHA256, .aes256GCMSHA384:
-                try AESGCM.seal(plaintext: innerSpan, into: &ctDest, tag: &tagDest, using: key.span, nonce: nonce.span, authenticating: aad.span)
+                switch preparedAES {
+                case .some(let prep):
+                    try prep.seal(plaintext: innerSpan, into: &ctDest, tag: &tagDest, nonce: nonce.span, authenticating: aad.span)
+                case .none:
+                    try AESGCM.seal(plaintext: innerSpan, into: &ctDest, tag: &tagDest, using: key.span, nonce: nonce.span, authenticating: aad.span)
+                }
             }
         } catch {
             var sms = scratch.mutableSpan
@@ -572,7 +590,7 @@ struct TLS13TrafficState: ~Copyable {
         aad5: borrowing Span<UInt8>,
         payload: borrowing Span<UInt8>,
         into plaintext: inout MutableSpan<UInt8>
-    ) throws(TLS13Error) -> (contentType: UInt8, byteCount: Int) {
+    ) throws(TLSError) -> (contentType: UInt8, byteCount: Int) {
         guard payload.count <= Self.maxCiphertextPayloadLength else { throw .recordTooLarge }
         guard payload.count >= 17 else { throw .decryptionFailed }
         guard sequenceNumber < UInt64.max else { throw .sequenceNumberOverflow }
@@ -591,7 +609,12 @@ struct TLS13TrafficState: ~Copyable {
                 case .chacha20Poly1305SHA256:
                     try ChaCha20Poly1305.open(ciphertext: ctSpan, tag: tagSpan, into: &ptDest, using: key.span, nonce: nonce.span, authenticating: aad5)
                 case .aes128GCMSHA256, .aes256GCMSHA384:
-                    try AESGCM.open(ciphertext: ctSpan, tag: tagSpan, into: &ptDest, using: key.span, nonce: nonce.span, authenticating: aad5)
+                    switch preparedAES {
+                    case .some(let prep):
+                        try prep.open(ciphertext: ctSpan, tag: tagSpan, into: &ptDest, nonce: nonce.span, authenticating: aad5)
+                    case .none:
+                        try AESGCM.open(ciphertext: ctSpan, tag: tagSpan, into: &ptDest, using: key.span, nonce: nonce.span, authenticating: aad5)
+                    }
                 }
             } catch {
                 throw .decryptionFailed
@@ -615,7 +638,12 @@ struct TLS13TrafficState: ~Copyable {
             case .chacha20Poly1305SHA256:
                 try ChaCha20Poly1305.open(ciphertext: ctSpan, tag: tagSpan, into: &ptScratch, using: key.span, nonce: nonce.span, authenticating: aad5)
             case .aes128GCMSHA256, .aes256GCMSHA384:
-                try AESGCM.open(ciphertext: ctSpan, tag: tagSpan, into: &ptScratch, using: key.span, nonce: nonce.span, authenticating: aad5)
+                switch preparedAES {
+                case .some(let prep):
+                    try prep.open(ciphertext: ctSpan, tag: tagSpan, into: &ptScratch, nonce: nonce.span, authenticating: aad5)
+                case .none:
+                    try AESGCM.open(ciphertext: ctSpan, tag: tagSpan, into: &ptScratch, using: key.span, nonce: nonce.span, authenticating: aad5)
+                }
             }
         } catch {
             throw .decryptionFailed
@@ -634,7 +662,7 @@ struct TLS13TrafficState: ~Copyable {
     }
 
     /// Convenience allocating wrapper for handshake records.
-    mutating func sealRecord(contentType: UInt8, plaintext: borrowing Span<UInt8>) throws(TLS13Error) -> [UInt8] {
+    mutating func sealRecord(contentType: UInt8, plaintext: borrowing Span<UInt8>) throws(TLSError) -> [UInt8] {
         guard plaintext.count <= Self.maxPlaintextLength else { throw .recordTooLarge }
         var out = [UInt8](repeating: 0, count: 5 &+ plaintext.count &+ 1 &+ 16)
         var ms = out.mutableSpan
@@ -643,7 +671,7 @@ struct TLS13TrafficState: ~Copyable {
     }
 
     /// Convenience allocating wrapper for handshake / buffered records.
-    mutating func openRecord(aad5: borrowing Span<UInt8>, payload: borrowing Span<UInt8>) throws(TLS13Error) -> (contentType: UInt8, plaintext: [UInt8]) {
+    mutating func openRecord(aad5: borrowing Span<UInt8>, payload: borrowing Span<UInt8>) throws(TLSError) -> (contentType: UInt8, plaintext: [UInt8]) {
         guard payload.count >= 17 else { throw .decryptionFailed }
         guard payload.count <= Self.maxCiphertextPayloadLength else { throw .recordTooLarge }
         var out = [UInt8](repeating: 0, count: payload.count &- 16)
@@ -655,6 +683,7 @@ struct TLS13TrafficState: ~Copyable {
 
     mutating func wipe() {
         key.zeroize()
+        preparedAES = nil
         trafficSecret.zeroize()
         iv.zeroize()
         if !scratch.isEmpty {

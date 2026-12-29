@@ -1,9 +1,9 @@
 #!/bin/zsh
-# Pure Embedded Swift build & verification for swift-tls13 (macOS + iOS arm64).
+# Pure Embedded Swift build & verification for swift-tls (macOS + iOS arm64).
 # Proves:
 #   - TLSTypes compiles with ZERO dependencies!
-#   - TLS13Core compiles PURE SANS-I/O (TLSTypes + CryptoCore + CryptoX509 only: NO CTLSNet, NO ByteCodecs, NO SIMDKit!)
-#   - TLS13 + TLS13LiveTest verify RFC 9001 QUIC v1 keys, Client <-> Server X25519MLKEM768 PQ handshake
+#   - TLSCore compiles PURE SANS-I/O (TLSTypes + CryptoCore + CryptoX509 only: NO CTLSNet, NO ByteCodecs, NO SIMDKit!)
+#   - TLS + TLSLiveTest verify RFC 9001 QUIC v1 keys, Client <-> Server X25519MLKEM768 PQ handshake
 #     with capability suspension & zero-alloc MutableSpan records, and live internet TLS 1.3!
 set -euo pipefail
 
@@ -51,40 +51,40 @@ print "=== Building TLSTypes (macos Embedded Swift, ZERO dependencies) ==="
     -emit-object -o "$out/macos/TLSTypes.o" "$root"/Sources/TLSTypes/*.swift
 print "TLSTypes (macos): ok ($(stat -f %z "$out/macos/TLSTypes.o") bytes)"
 
-print "=== Building TLS13Core (macos Embedded Swift, PURE SANS-I/O: no CTLSNet, no ByteCodecs) ==="
+print "=== Building TLSCore (macos Embedded Swift, PURE SANS-I/O: no CTLSNet, no ByteCodecs) ==="
 "$TC/bin/swiftc" "${core_flags[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" \
     -I "$out/macos" -I "$crypto_mac" -parse-as-library \
-    -module-name TLS13Core -emit-module -emit-module-path "$out/macos/TLS13Core.swiftmodule" \
-    -emit-object -o "$out/macos/TLS13Core.o" "$root"/Sources/TLS13Core/*.swift
-print "TLS13Core (macos): ok ($(stat -f %z "$out/macos/TLS13Core.o") bytes)"
+    -module-name TLSCore -emit-module -emit-module-path "$out/macos/TLSCore.swiftmodule" \
+    -emit-object -o "$out/macos/TLSCore.o" "$root"/Sources/TLSCore/*.swift
+print "TLSCore (macos): ok ($(stat -f %z "$out/macos/TLSCore.o") bytes)"
 
-print "=== Building TLS13 (macos Embedded Swift, POSIX transport + HTTPS) ==="
+print "=== Building TLS (macos Embedded Swift, POSIX transport + HTTPS) ==="
 "$TC/bin/swiftc" "${transport_flags[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" \
     -I "$out/macos" -I "$crypto_mac" -I "$deps_mac" -parse-as-library \
-    -module-name TLS13 -emit-module -emit-module-path "$out/macos/TLS13.swiftmodule" \
-    -emit-object -o "$out/macos/TLS13.o" "$root"/Sources/TLS13/*.swift
-print "TLS13 (macos): ok ($(stat -f %z "$out/macos/TLS13.o") bytes)"
+    -module-name TLS -emit-module -emit-module-path "$out/macos/TLS.swiftmodule" \
+    -emit-object -o "$out/macos/TLS.o" "$root"/Sources/TLS/*.swift
+print "TLS (macos): ok ($(stat -f %z "$out/macos/TLS.o") bytes)"
 
-print "=== Building & Running TLS13LiveTest (pure Embedded Swift, ZERO curl, ZERO URLSession) ==="
+print "=== Building & Running TLSLiveTest (pure Embedded Swift, ZERO curl, ZERO URLSession) ==="
 "$TC/bin/swiftc" "${transport_flags[@]}" -target arm64-apple-macos27.0 -sdk "$mac_sdk" \
     -I "$out/macos" -I "$crypto_mac" -I "$deps_mac" -parse-as-library \
-    -module-name TLS13LiveTest -emit-object -o "$out/macos/TLS13LiveTest.o" \
-    "$root/Sources/TLS13LiveTest/Main.swift"
+    -module-name TLSLiveTest -emit-object -o "$out/macos/TLSLiveTest.o" \
+    "$root/Sources/TLSLiveTest/Main.swift"
 
 "$TC/bin/clang" -target arm64-apple-macos27.0 -isysroot "$mac_sdk" -fuse-ld="$ld" \
-    "$out/macos/TLSTypes.o" "$out/macos/TLS13Core.o" "$out/macos/TLS13.o" "$out/macos/TLS13LiveTest.o" \
+    "$out/macos/TLSTypes.o" "$out/macos/TLSCore.o" "$out/macos/TLS.o" "$out/macos/TLSLiveTest.o" \
     "$crypto_mac/SIMDKit.o" "$crypto_mac/NetTypes.o" "$crypto_mac/ASN1.o" \
     "$crypto_mac/CryptoCore.o" "$crypto_mac/CryptoX509.o" \
     "$deps_mac/PackedBits.o" "$deps_mac/ByteCodecs.o" \
     "$TC/lib/swift/embedded/arm64-apple-macos/libswiftUnicodeDataTables.a" \
     -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-x -Wl,-no_exported_symbols \
-    -o "$out/macos/TLS13LiveTest"
+    -o "$out/macos/TLSLiveTest"
 
-"$out/macos/TLS13LiveTest"
-print "TLS13LiveTest binary size: $(stat -f %z "$out/macos/TLS13LiveTest") bytes"
-"$TC/bin/llvm-objdump" --macho --dylibs-used "$out/macos/TLS13LiveTest"
+"$out/macos/TLSLiveTest"
+print "TLSLiveTest binary size: $(stat -f %z "$out/macos/TLSLiveTest") bytes"
+"$TC/bin/llvm-objdump" --macho --dylibs-used "$out/macos/TLSLiveTest"
 
-print "=== Building TLSTypes + TLS13Core + TLS13 (ios arm64-apple-ios27.0 Embedded Swift) ==="
+print "=== Building TLSTypes + TLSCore + TLS (ios arm64-apple-ios27.0 Embedded Swift) ==="
 "$TC/bin/swiftc" "${base_flags[@]}" -target arm64-apple-ios27.0 -Xfrontend -target-cpu -Xfrontend apple-a15 \
     -sdk "$ios_sdk" -parse-as-library \
     -module-name TLSTypes -emit-module -emit-module-path "$out/ios/TLSTypes.swiftmodule" \
@@ -93,12 +93,12 @@ print "TLSTypes (ios): ok ($(stat -f %z "$out/ios/TLSTypes.o") bytes)"
 
 "$TC/bin/swiftc" "${core_flags[@]}" -target arm64-apple-ios27.0 -Xfrontend -target-cpu -Xfrontend apple-a15 \
     -sdk "$ios_sdk" -I "$out/ios" -I "$crypto_ios" -parse-as-library \
-    -module-name TLS13Core -emit-module -emit-module-path "$out/ios/TLS13Core.swiftmodule" \
-    -emit-object -o "$out/ios/TLS13Core.o" "$root"/Sources/TLS13Core/*.swift
-print "TLS13Core (ios): ok ($(stat -f %z "$out/ios/TLS13Core.o") bytes)"
+    -module-name TLSCore -emit-module -emit-module-path "$out/ios/TLSCore.swiftmodule" \
+    -emit-object -o "$out/ios/TLSCore.o" "$root"/Sources/TLSCore/*.swift
+print "TLSCore (ios): ok ($(stat -f %z "$out/ios/TLSCore.o") bytes)"
 
 "$TC/bin/swiftc" "${transport_flags[@]}" -target arm64-apple-ios27.0 -Xfrontend -target-cpu -Xfrontend apple-a15 \
     -sdk "$ios_sdk" -I "$out/ios" -I "$crypto_ios" -I "$deps_ios" -parse-as-library \
-    -module-name TLS13 -emit-module -emit-module-path "$out/ios/TLS13.swiftmodule" \
-    -emit-object -o "$out/ios/TLS13.o" "$root"/Sources/TLS13/*.swift
-print "TLS13 (ios): ok ($(stat -f %z "$out/ios/TLS13.o") bytes)"
+    -module-name TLS -emit-module -emit-module-path "$out/ios/TLS.swiftmodule" \
+    -emit-object -o "$out/ios/TLS.o" "$root"/Sources/TLS/*.swift
+print "TLS (ios): ok ($(stat -f %z "$out/ios/TLS.o") bytes)"

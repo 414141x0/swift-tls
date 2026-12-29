@@ -1,11 +1,11 @@
-// HTTPSClient.swift — Pure Embedded Swift HTTP/1.1 client over TLS13Connection + ByteCodecs (gzip/deflate).
+// HTTPSClient.swift — Pure Embedded Swift HTTP/1.1 client over TLSConnection + ByteCodecs (gzip/deflate).
 // Zero curl, zero URLSession, zero Foundation, zero Security.framework.
 
 import ByteCodecs
 import CTLSNet
 public import CryptoX509
 import SIMDKit
-public import TLS13Core
+public import TLSCore
 public import TLSTypes
 
 /// Parsed HTTPS response returned by ``HTTPSClient``.
@@ -13,10 +13,10 @@ public struct HTTPSResponse: Sendable {
     public let statusCode: Int
     public let body: [UInt8]
     public let location: String
-    public let cipherSuite: TLS13CipherSuite
+    public let cipherSuite: TLSCipherSuite
 }
 
-/// Pure Embedded Swift HTTPS/1.1 client backed by ``TLS13Connection``, ``X509TrustStore``,
+/// Pure Embedded Swift HTTPS/1.1 client backed by ``TLSConnection``, ``X509TrustStore``,
 /// and `ByteCodecs` (`Inflate.gzip` / `Inflate.zlib`).
 public enum HTTPSClient {
     /// Cached root CA store loaded directly from `/etc/ssl/cert.pem` via POSIX `open`/`read`.
@@ -50,7 +50,7 @@ public enum HTTPSClient {
         maxBytes: Int = 2 * 1024 * 1024,
         trustStore: X509TrustStore = systemTrustStore,
         evaluationTime: Int64? = nil
-    ) throws(TLS13Error) -> HTTPSResponse {
+    ) throws(TLSError) -> HTTPSResponse {
         var currentURL = url
         var currentMethod = method
         var currentBody = jsonBody
@@ -59,7 +59,7 @@ public enum HTTPSClient {
             guard let parsed = parseHTTPSURL(currentURL) else { throw .invalidURL }
             let policy = CertificateTrustPolicy.tlsServer(hostname: parsed.host, evaluationTime: evaluationTime)
             let config = TLSConfiguration(hostname: parsed.host, trustStore: trustStore, trustPolicy: policy)
-            var conn = try TLS13Connection(configuration: config, port: parsed.port)
+            var conn = try TLSConnection(configuration: config, port: parsed.port)
 
             let reqBytes = buildHTTPRequest(
                 method: currentMethod,
@@ -217,7 +217,7 @@ public enum HTTPSClient {
     ) -> [UInt8] {
         var req = "\(method) \(path) HTTP/1.1\r\n"
         req += "Host: \(host)\r\n"
-        req += "User-Agent: Masthain/1.0 (EmbeddedSwift-TLS13)\r\n"
+        req += "User-Agent: Masthain/1.0 (EmbeddedSwift-TLS)\r\n"
         req += "Accept: application/json, image/*;q=0.8\r\n"
         req += "Accept-Encoding: gzip\r\n"
         if !accessToken.isEmpty {
@@ -233,7 +233,7 @@ public enum HTTPSClient {
         return out
     }
 
-    private static func decodeHTTPResponse(_ raw: borrowing Span<UInt8>, cipherSuite: TLS13CipherSuite) throws(TLS13Error) -> HTTPSResponse {
+    private static func decodeHTTPResponse(_ raw: borrowing Span<UInt8>, cipherSuite: TLSCipherSuite) throws(TLSError) -> HTTPSResponse {
         // Locate "\r\n\r\n" via 16-byte SIMD scan for '\r'
         var headerEnd = -1
         var scan = 0

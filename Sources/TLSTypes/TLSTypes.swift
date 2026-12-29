@@ -126,9 +126,6 @@ public enum TLSCipherSuite: UInt16, Equatable, Hashable, CaseIterable, Sendable 
     public var usesSHA384: Bool { self == .aes256GCMSHA384 }
 }
 
-/// Compatibility alias preserving `TLS13CipherSuite` source compatibility.
-public typealias TLS13CipherSuite = TLSCipherSuite
-
 /// TLS 1.3 NamedGroups including classical ECDHE and hybrid post-quantum `X25519MLKEM768` (`0x11EC`).
 @frozen
 public enum TLSKeyExchangeGroup: UInt16, Equatable, Hashable, Sendable {

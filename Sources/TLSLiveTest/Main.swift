@@ -1,4 +1,4 @@
-// TLS13LiveTest/Main.swift — Pure Embedded Swift verification for TLSTypes, TLS13Core
+// TLSLiveTest/Main.swift — Pure Embedded Swift verification for TLSTypes, TLSCore
 // (RFC 9001 QUIC v1 Initial keys, Client <-> Server X25519MLKEM768 hybrid PQ handshake with
 // capability suspension & zero-allocation MutableSpan records, single-buffer TLSOutput),
 // and live RFC 8446 TLS 1.3 internet connections!
@@ -8,8 +8,8 @@ import ASN1
 import CryptoCore
 import CryptoX509
 import NetTypes
-import TLS13
-import TLS13Core
+import TLS
+import TLSCore
 import TLSTypes
 
 private func fail(_ msg: String) -> Never {
@@ -142,7 +142,7 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
     return cert.finish()
 }
 
-@main struct TLS13LiveTestRunner {
+@main struct TLSLiveTestRunner {
     static func main() {
         // 0. TLSTypes & TLSRecordSizing vocabulary checks
         do {
@@ -174,7 +174,7 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
         }
         print("PASS: RFC 9001 Appendix A.1 QUIC v1 Initial Key Derivation (client + server key/iv/hp)")
 
-        // 2. Pure sans-I/O TLS13Core framing, OutputSpan drain & RFC 8446 bounds
+        // 2. Pure sans-I/O TLSCore framing, OutputSpan drain & RFC 8446 bounds
         do {
             let cfg = TLSConfiguration(hostname: "example.com", trustStore: X509TrustStore())
             var session = TLSClientSession(configuration: cfg)
@@ -217,7 +217,7 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
             expect(session.state == .failed, "Failed session must transition to .failed")
             chBytes.removeAll()
         }
-        print("PASS: Pure sans-I/O TLS13Core framing, OutputSpan drain, fragmentation & RFC 8446 bounds")
+        print("PASS: Pure sans-I/O TLSCore framing, OutputSpan drain, fragmentation & RFC 8446 bounds")
 
         // 3. Full End-to-End In-Memory Client <-> Server TLS 1.3 Handshake with:
         //    - ASN1.DERWriter synthesized Ed25519 X.509v3 certificate
@@ -362,16 +362,16 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
         print("Loaded \(rootCount) root CAs from /etc/ssl/cert.pem (pure Embedded Swift CryptoX509 X509TrustStore)")
         if rootCount < 50 { fail("Expected system root CA bundle") }
 
-        // 4. Direct TLS13Connection inspecting negotiated TLSConnectionInfo + SPKI pin rejection
+        // 4. Direct TLSConnection inspecting negotiated TLSConnectionInfo + SPKI pin rejection
         do {
             let cfg = TLSConfiguration(hostname: "iosdev.space", trustStore: HTTPSClient.systemTrustStore)
-            let conn = try TLS13Connection(configuration: cfg, port: 443)
+            let conn = try TLSConnection(configuration: cfg, port: 443)
             let info = conn.connectionInfo
             print("iosdev.space handshake: suite=0x\(String(info.cipherSuite.rawValue, radix: 16)) | alpn=\(info.alpnProtocol ?? "none") | group=0x\(String(info.keyExchangeGroup.rawValue, radix: 16)) | certs=\(info.peerCertificateCount)")
             expect(info.peerCertificateCount >= 1, "Expected peer certificate chain")
             conn.close()
         } catch {
-            fail("Direct TLS13Connection to iosdev.space failed: \(error.label)")
+            fail("Direct TLSConnection to iosdev.space failed: \(error.label)")
         }
 
         // 5. Live Post-Quantum Hybrid TLS 1.3 handshake (`X25519MLKEM768`, 0x11EC) to Cloudflare / Mastodon!
@@ -381,13 +381,13 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
                 trustStore: HTTPSClient.systemTrustStore,
                 enablePostQuantumHybrid: true
             )
-            let pqConn = try TLS13Connection(configuration: pqCfg, port: 443)
+            let pqConn = try TLSConnection(configuration: pqCfg, port: 443)
             let info = pqConn.connectionInfo
             print("LIVE PQ handshake (mastodon.social): suite=0x\(String(info.cipherSuite.rawValue, radix: 16)) | group=0x\(String(info.keyExchangeGroup.rawValue, radix: 16)) (\(info.keyExchangeGroup.isPostQuantumHybrid ? "X25519MLKEM768 PQ!" : "classical fallback")) | certs=\(info.peerCertificateCount)")
             expect(info.peerCertificateCount >= 1, "Expected live PQ peer certificate chain")
             pqConn.close()
         } catch {
-            fail("Live PQ TLS13Connection to mastodon.social failed: \(error.label)")
+            fail("Live PQ TLSConnection to mastodon.social failed: \(error.label)")
         }
 
         // Verify intentional SPKI pin mismatch is rejected during live handshake
@@ -398,7 +398,7 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
             let badCfg = TLSConfiguration(hostname: "iosdev.space", trustStore: HTTPSClient.systemTrustStore, trustPolicy: badPolicy)
             var rejected = false
             do {
-                let c = try TLS13Connection(configuration: badCfg, port: 443)
+                let c = try TLSConnection(configuration: badCfg, port: 443)
                 c.close()
             } catch .certificateVerificationFailed {
                 rejected = true
@@ -440,6 +440,6 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
             fail("hachyderm.io TLS 1.3 failed: \(error.label)")
         }
 
-        print("PURE EMBEDDED SWIFT TLSTypes + TLS13Core + TLS13 LIVE INTERNET VERIFICATION: ALL PASSED!")
+        print("PURE EMBEDDED SWIFT TLSTypes + TLSCore + TLS LIVE INTERNET VERIFICATION: ALL PASSED!")
     }
 }

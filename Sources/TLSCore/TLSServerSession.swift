@@ -59,7 +59,7 @@ public struct TLSServerSession: ~Copyable {
     private var inboundBuffer: [UInt8] = []
     private var inboundOffset: Int = 0
     private var decryptedHSBuffer: [UInt8] = []
-    private var transcript = TLS13Transcript()
+    private var transcript = TLSTranscript()
 
     private var negotiatedSuite: TLSCipherSuite = .aes128GCMSHA256
     private var negotiatedGroup: TLSKeyExchangeGroup = .x25519
@@ -70,10 +70,10 @@ public struct TLSServerSession: ~Copyable {
     private var handshakeSecret: SymmetricKey? = nil
     private var clientHSSecret: SymmetricKey? = nil
     private var serverHSSecret: SymmetricKey? = nil
-    private var clientHS: TLS13TrafficState? = nil
-    private var serverHS: TLS13TrafficState? = nil
-    private var clientApp: TLS13TrafficState? = nil
-    private var serverApp: TLS13TrafficState? = nil
+    private var clientHS: TLSTrafficState? = nil
+    private var serverHS: TLSTrafficState? = nil
+    private var clientApp: TLSTrafficState? = nil
+    private var serverApp: TLSTrafficState? = nil
 
     public init(configuration: TLSServerConfiguration) {
         self.configuration = configuration
@@ -103,7 +103,7 @@ public struct TLSServerSession: ~Copyable {
         for i in 0..<bytes.count { inboundBuffer.append(bytes[i]) }
     }
 
-    public mutating func step() throws(TLS13Error) -> TLSInboundEvent {
+    public mutating func step() throws(TLSError) -> TLSInboundEvent {
         do {
             return try stepInternal()
         } catch {
@@ -114,7 +114,7 @@ public struct TLSServerSession: ~Copyable {
     }
 
     /// Resumes server handshake after computing the `CertificateVerify` signature.
-    public mutating func resume(_ response: TLSCapabilityResponse) throws(TLS13Error) -> TLSInboundEvent {
+    public mutating func resume(_ response: TLSCapabilityResponse) throws(TLSError) -> TLSInboundEvent {
         guard state == .awaitingSigningCapability, let tok = pendingSignToken else { throw .invalidState }
         guard case .signature(let respTok, let scheme, let sigBytes) = response else { throw .invalidState }
         guard respTok == tok else { throw .invalidCapabilityToken }
@@ -141,7 +141,7 @@ public struct TLSServerSession: ~Copyable {
         // Emit Server Finished (0x14)
         let suite = negotiatedSuite
         let empty = InlineArray<0, UInt8>(repeating: 0)
-        let sFinKey = TLS13KeySchedule.hkdfExpandLabel(
+        let sFinKey = TLSKeySchedule.hkdfExpandLabel(
             usesSHA384: suite.usesSHA384,
             secret: sHSSecret,
             label: "finished",
@@ -149,7 +149,7 @@ public struct TLSServerSession: ~Copyable {
             length: suite.hashLength
         )
         let preFinHash = transcript.currentHash()
-        let verifyData = TLS13KeySchedule.hmac(usesSHA384: suite.usesSHA384, key: sFinKey, data: preFinHash.span)
+        let verifyData = TLSKeySchedule.hmac(usesSHA384: suite.usesSHA384, key: sFinKey, data: preFinHash.span)
         var finMsg: [UInt8] = [0x14, 0x00, UInt8((verifyData.count >> 8) & 0xFF), UInt8(verifyData.count & 0xFF)]
         finMsg += verifyData
         transcript.update(finMsg.span)
@@ -165,19 +165,19 @@ public struct TLSServerSession: ~Copyable {
         let serverFinHash = transcript.currentHash()
         let emptyHash = transcript.emptyHash()
         let zeros = [UInt8](repeating: 0, count: suite.hashLength)
-        let derivedHS = TLS13KeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: hsSec, label: "derived", transcriptHash: emptyHash.span)
-        let masterSecret = TLS13KeySchedule.hkdfExtract(usesSHA384: suite.usesSHA384, salt: derivedHS.span, ikm: zeros.span)
-        let cAppSec = TLS13KeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: masterSecret, label: "c ap traffic", transcriptHash: serverFinHash.span)
-        let sAppSec = TLS13KeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: masterSecret, label: "s ap traffic", transcriptHash: serverFinHash.span)
+        let derivedHS = TLSKeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: hsSec, label: "derived", transcriptHash: emptyHash.span)
+        let masterSecret = TLSKeySchedule.hkdfExtract(usesSHA384: suite.usesSHA384, salt: derivedHS.span, ikm: zeros.span)
+        let cAppSec = TLSKeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: masterSecret, label: "c ap traffic", transcriptHash: serverFinHash.span)
+        let sAppSec = TLSKeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: masterSecret, label: "s ap traffic", transcriptHash: serverFinHash.span)
 
-        self.clientApp = TLS13TrafficState(suite: suite, secret: consume cAppSec)
-        self.serverApp = TLS13TrafficState(suite: suite, secret: consume sAppSec)
+        self.clientApp = TLSTrafficState(suite: suite, secret: consume cAppSec)
+        self.serverApp = TLSTrafficState(suite: suite, secret: consume sAppSec)
         self.state = .awaitingClientFinished
         return .handshakeProgress
     }
 
     /// Zero-allocation application data seal directly into caller-owned `output`.
-    public mutating func sealApplicationData(_ plaintext: borrowing Span<UInt8>, into output: inout MutableSpan<UInt8>) throws(TLS13Error) -> Int {
+    public mutating func sealApplicationData(_ plaintext: borrowing Span<UInt8>, into output: inout MutableSpan<UInt8>) throws(TLSError) -> Int {
         guard state == .connected, var st = serverApp.take() else { throw .invalidState }
         let n = try st.sealRecord(contentType: 0x17, plaintext: plaintext, into: &output)
         serverApp = consume st
@@ -185,7 +185,7 @@ public struct TLSServerSession: ~Copyable {
     }
 
     /// Zero-allocation application record decrypt directly into caller-owned `output`.
-    public mutating func openApplicationRecord(_ record: borrowing Span<UInt8>, into output: inout MutableSpan<UInt8>) throws(TLS13Error) -> Int {
+    public mutating func openApplicationRecord(_ record: borrowing Span<UInt8>, into output: inout MutableSpan<UInt8>) throws(TLSError) -> Int {
         guard state == .connected, record.count >= 5, var st = clientApp.take() else { throw .invalidState }
         let (innerType, n) = try st.openRecord(aad5: record.extracting(0..<5), payload: record.extracting(5..<record.count), into: &output)
         clientApp = consume st
@@ -194,7 +194,7 @@ public struct TLSServerSession: ~Copyable {
         return n
     }
 
-    private mutating func stepInternal() throws(TLS13Error) -> TLSInboundEvent {
+    private mutating func stepInternal() throws(TLSError) -> TLSInboundEvent {
         switch state {
         case .closed: return .closeNotify
         case .failed: throw .invalidState
@@ -202,7 +202,7 @@ public struct TLSServerSession: ~Copyable {
         case .awaitingClientHello: return try stepClientHello()
         case .awaitingClientFinished: return try stepClientFinished()
         case .connected:
-            guard let rec = try popRawRecord(maxBodyLen: TLS13TrafficState.maxCiphertextPayloadLength) else { return .needMoreData }
+            guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxCiphertextPayloadLength) else { return .needMoreData }
             if rec.contentType == 0x14 { return .handshakeProgress }
             guard rec.contentType == 0x17, var st = clientApp.take() else { throw .handshakeProtocolError }
             let (innerType, pt) = try st.openRecord(aad5: rec.header.span, payload: rec.body.span)
@@ -213,8 +213,8 @@ public struct TLSServerSession: ~Copyable {
         }
     }
 
-    private mutating func stepClientHello() throws(TLS13Error) -> TLSInboundEvent {
-        guard let rec = try popRawRecord(maxBodyLen: TLS13TrafficState.maxPlaintextLength) else { return .needMoreData }
+    private mutating func stepClientHello() throws(TLSError) -> TLSInboundEvent {
+        guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxPlaintextLength) else { return .needMoreData }
         guard rec.contentType == 0x16, rec.body.count >= 4, rec.body[0] == 0x01 else { throw .handshakeProtocolError }
         let msgLen = (Int(rec.body[1]) &<< 16) | (Int(rec.body[2]) &<< 8) | Int(rec.body[3])
         guard rec.body.count >= 4 &+ msgLen else { throw .handshakeProtocolError }
@@ -358,16 +358,16 @@ public struct TLSServerSession: ~Copyable {
         // Handshake key schedule
         let zeros = [UInt8](repeating: 0, count: suite.hashLength)
         let emptyHash = transcript.emptyHash()
-        let earlySec = TLS13KeySchedule.hkdfExtract(usesSHA384: suite.usesSHA384, salt: zeros.span, ikm: zeros.span)
-        let derEarly = TLS13KeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: earlySec, label: "derived", transcriptHash: emptyHash.span)
-        let hsSec = TLS13KeySchedule.hkdfExtract(usesSHA384: suite.usesSHA384, salt: derEarly.span, ikm: sharedSecret.span)
+        let earlySec = TLSKeySchedule.hkdfExtract(usesSHA384: suite.usesSHA384, salt: zeros.span, ikm: zeros.span)
+        let derEarly = TLSKeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: earlySec, label: "derived", transcriptHash: emptyHash.span)
+        let hsSec = TLSKeySchedule.hkdfExtract(usesSHA384: suite.usesSHA384, salt: derEarly.span, ikm: sharedSecret.span)
         let shHash = transcript.currentHash()
-        let cHS = TLS13KeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: hsSec, label: "c hs traffic", transcriptHash: shHash.span)
-        let sHS = TLS13KeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: hsSec, label: "s hs traffic", transcriptHash: shHash.span)
+        let cHS = TLSKeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: hsSec, label: "c hs traffic", transcriptHash: shHash.span)
+        let sHS = TLSKeySchedule.deriveSecret(usesSHA384: suite.usesSHA384, secret: hsSec, label: "s hs traffic", transcriptHash: shHash.span)
 
         let cHSCopy = TLSClientSession.cloneKey(cHS)
         let sHSCopy = TLSClientSession.cloneKey(sHS)
-        var sHSTraffic = TLS13TrafficState(suite: suite, secret: consume sHS)
+        var sHSTraffic = TLSTrafficState(suite: suite, secret: consume sHS)
 
         // Emit EncryptedExtensions (0x08) + Certificate (0x0B)
         var eeExts: [UInt8] = []
@@ -422,7 +422,7 @@ public struct TLSServerSession: ~Copyable {
         self.handshakeSecret = consume hsSec
         self.clientHSSecret = consume cHSCopy
         self.serverHSSecret = consume sHSCopy
-        self.clientHS = TLS13TrafficState(suite: suite, secret: consume cHS)
+        self.clientHS = TLSTrafficState(suite: suite, secret: consume cHS)
         self.serverHS = consume sHSTraffic
         let tok = TLSCapabilityToken(1)
         self.pendingSignToken = tok
@@ -430,7 +430,7 @@ public struct TLSServerSession: ~Copyable {
         return .capabilityRequired(.signCertificateVerify(token: tok, scheme: configuration.signatureScheme, contentToSign: contentToSign))
     }
 
-    private mutating func stepClientFinished() throws(TLS13Error) -> TLSInboundEvent {
+    private mutating func stepClientFinished() throws(TLSError) -> TLSInboundEvent {
         while true {
             if decryptedHSBuffer.count >= 4 {
                 let len = (Int(decryptedHSBuffer[1]) &<< 16) | (Int(decryptedHSBuffer[2]) &<< 8) | Int(decryptedHSBuffer[3])
@@ -440,14 +440,14 @@ public struct TLSServerSession: ~Copyable {
                     decryptedHSBuffer.removeFirst(4 &+ len)
                     guard let cHSSec = clientHSSecret.take() else { throw .invalidState }
                     let empty = InlineArray<0, UInt8>(repeating: 0)
-                    let cFinKey = TLS13KeySchedule.hkdfExpandLabel(
+                    let cFinKey = TLSKeySchedule.hkdfExpandLabel(
                         usesSHA384: negotiatedSuite.usesSHA384,
                         secret: cHSSec,
                         label: "finished",
                         context: empty.span,
                         length: negotiatedSuite.hashLength
                     )
-                    let expected = TLS13KeySchedule.hmac(usesSHA384: negotiatedSuite.usesSHA384, key: cFinKey, data: transcript.currentHash().span)
+                    let expected = TLSKeySchedule.hmac(usesSHA384: negotiatedSuite.usesSHA384, key: cFinKey, data: transcript.currentHash().span)
                     guard constantTimeEqual(expected.span, body.span) else { throw .finishedMACMismatch }
                     clientHS = nil
                     let info = TLSConnectionInfo(
@@ -462,7 +462,7 @@ public struct TLSServerSession: ~Copyable {
                     return .handshakeComplete(info)
                 }
             }
-            guard let rec = try popRawRecord(maxBodyLen: TLS13TrafficState.maxCiphertextPayloadLength) else { return .needMoreData }
+            guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxCiphertextPayloadLength) else { return .needMoreData }
             if rec.contentType == 0x14 { continue }
             guard rec.contentType == 0x17, var cHS = clientHS.take() else { throw .handshakeProtocolError }
             let (innerType, pt) = try cHS.openRecord(aad5: rec.header.span, payload: rec.body.span)
@@ -474,7 +474,7 @@ public struct TLSServerSession: ~Copyable {
 
     private struct RawRecord { let contentType: UInt8; let header: InlineArray<5, UInt8>; let body: [UInt8] }
 
-    private mutating func popRawRecord(maxBodyLen: Int) throws(TLS13Error) -> RawRecord? {
+    private mutating func popRawRecord(maxBodyLen: Int) throws(TLSError) -> RawRecord? {
         let avail = inboundBuffer.count &- inboundOffset
         guard avail >= 5 else { return nil }
         let recType = inboundBuffer[inboundOffset]

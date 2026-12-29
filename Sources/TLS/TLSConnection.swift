@@ -1,9 +1,9 @@
-// TLS13Connection.swift — Thin POSIX TCP transport adapter driving the pure sans-I/O `TLSClientSession`.
+// TLSConnection.swift — Thin POSIX TCP transport adapter driving the pure sans-I/O `TLSClientSession`.
 // Zero Apple frameworks, zero curl, zero unsafe.
 
 import CTLSNet
 public import CryptoX509
-public import TLS13Core
+public import TLSCore
 public import TLSTypes
 
 // MARK: - RAII POSIX TCP Socket
@@ -14,7 +14,7 @@ public struct TCPConnection: ~Copyable {
     public let fd: Int32
 
     /// Connects a TCP socket to `host:port`.
-    public init(host: String, port: UInt16) throws(TLS13Error) {
+    public init(host: String, port: UInt16) throws(TLSError) {
         var hostBytes = [UInt8](host.utf8)
         guard !hostBytes.isEmpty else { throw .invalidURL }
         hostBytes.append(0)
@@ -23,7 +23,7 @@ public struct TCPConnection: ~Copyable {
         self.fd = raw
     }
 
-    public borrowing func writeAll(_ bytes: borrowing Span<UInt8>) throws(TLS13Error) {
+    public borrowing func writeAll(_ bytes: borrowing Span<UInt8>) throws(TLSError) {
         var sent = 0
         while sent < bytes.count {
             let chunk = bytes.extracting(sent..<bytes.count)
@@ -34,7 +34,7 @@ public struct TCPConnection: ~Copyable {
     }
 
     /// Reads up to `buffer.count` bytes from the socket in a single `read(2)` call (`0` indicates clean EOF).
-    public borrowing func readSome(into buffer: inout MutableSpan<UInt8>) throws(TLS13Error) -> Int {
+    public borrowing func readSome(into buffer: inout MutableSpan<UInt8>) throws(TLSError) -> Int {
         var raw = buffer.mutableBytes
         let r = tls_fd_read(fd, &raw)
         if r == 0 { return 0 }
@@ -42,7 +42,7 @@ public struct TCPConnection: ~Copyable {
         return Int(r)
     }
 
-    public borrowing func readExact(into buffer: inout MutableSpan<UInt8>) throws(TLS13Error) {
+    public borrowing func readExact(into buffer: inout MutableSpan<UInt8>) throws(TLSError) {
         var got = 0
         while got < buffer.count {
             var slice = buffer._mutatingExtracting(got..<buffer.count)
@@ -67,7 +67,7 @@ public struct TCPConnection: ~Copyable {
 // MARK: - Synchronous POSIX Transport Adapter for TLSClientSession
 
 /// Synchronous POSIX TCP TLS 1.3 client connection built as a thin adapter over sans-I/O ``TLSClientSession``.
-public struct TLS13Connection: ~Copyable {
+public struct TLSConnection: ~Copyable {
     private var tcp: TCPConnection
     private var session: TLSClientSession
     private var ioScratch: [UInt8]
@@ -77,19 +77,19 @@ public struct TLS13Connection: ~Copyable {
     public let connectionInfo: TLSConnectionInfo
 
     /// Negotiated TLS 1.3 cipher suite.
-    public var cipherSuite: TLS13CipherSuite { connectionInfo.cipherSuite }
+    public var cipherSuite: TLSCipherSuite { connectionInfo.cipherSuite }
 
     /// Server hostname verified against the leaf certificate.
     public var hostname: String { connectionInfo.hostname }
 
     /// Connects to `host:port` using default TLS 1.3 settings and `trustStore`.
-    public init(host: String, port: UInt16 = 443, trustStore: X509TrustStore) throws(TLS13Error) {
+    public init(host: String, port: UInt16 = 443, trustStore: X509TrustStore) throws(TLSError) {
         try self.init(configuration: TLSConfiguration(hostname: host, trustStore: trustStore), port: port)
     }
 
     /// Connects to `configuration.hostname:port` and drives the sans-I/O ``TLSClientSession`` handshake to completion.
     @inline(never)
-    public init(configuration: TLSConfiguration, port: UInt16 = 443) throws(TLS13Error) {
+    public init(configuration: TLSConfiguration, port: UInt16 = 443) throws(TLSError) {
         let tcp = try TCPConnection(host: configuration.hostname, port: port)
         var session = TLSClientSession(configuration: configuration)
         var scratch = [UInt8](repeating: 0, count: 16384)
@@ -149,13 +149,13 @@ public struct TLS13Connection: ~Copyable {
     }
 
     /// Encrypts and transmits `data` in RFC 8446 16 KB TLS records.
-    public mutating func writeAll(_ data: borrowing Span<UInt8>) throws(TLS13Error) {
+    public mutating func writeAll(_ data: borrowing Span<UInt8>) throws(TLSError) {
         try session.writeApplicationData(data)
         try flushOutbound()
     }
 
     /// Reads the next decrypted application data chunk (returns empty array on clean EOF / `close_notify`).
-    public mutating func readChunk() throws(TLS13Error) -> [UInt8] {
+    public mutating func readChunk() throws(TLSError) -> [UInt8] {
         if peerClosed { return [] }
         while true {
             let event = try session.step()
@@ -183,7 +183,7 @@ public struct TLS13Connection: ~Copyable {
     }
 
     /// Initiates an RFC 8446 §4.6.3 `KeyUpdate` over the active TLS 1.3 connection.
-    public mutating func updateKeys(requestPeerUpdate: Bool = false) throws(TLS13Error) {
+    public mutating func updateKeys(requestPeerUpdate: Bool = false) throws(TLSError) {
         try session.initiateKeyUpdate(requestPeerUpdate: requestPeerUpdate)
         try flushOutbound()
     }
@@ -195,7 +195,7 @@ public struct TLS13Connection: ~Copyable {
         tcp.close()
     }
 
-    private mutating func flushOutbound() throws(TLS13Error) {
+    private mutating func flushOutbound() throws(TLSError) {
         guard session.hasPendingOutbound else { return }
         var out: [UInt8] = []
         session.drainOutbound(into: &out)
