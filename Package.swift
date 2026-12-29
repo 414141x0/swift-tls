@@ -1,6 +1,8 @@
 // swift-tools-version: 6.2
-// swift-tls13 — Pure Embedded Swift RFC 8446 TLS 1.3 & HTTP/1.1 Client
-// Built exclusively on CryptoCore (swift-cryptography), ByteCodecs (swift-cg), SIMDKit (swift-simd), and POSIX libSystem.
+// swift-tls13 — Pure Embedded Swift RFC 8446 TLS 1.3 Stack
+// Layered into:
+//   - TLS13Core (pure sans-I/O RFC 8446 state machine: CryptoCore + CryptoX509 only, zero sockets)
+//   - TLS13     (POSIX TCP adapter + HTTP/1.1 client over TLS13Core, CTLSNet, ByteCodecs, SIMDKit)
 
 import Foundation
 import PackageDescription
@@ -19,6 +21,7 @@ let package = Package(
     name: "swift-tls13",
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
+        .library(name: "TLS13Core", targets: ["TLS13Core"]),
         .library(name: "TLS13", targets: ["TLS13"]),
         .executable(name: "TLS13LiveTest", targets: ["TLS13LiveTest"]),
     ],
@@ -38,10 +41,19 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "TLS13Core",
+            dependencies: [
+                .product(name: "CryptoCore", package: "swift-cryptography"),
+                .product(name: "CryptoX509", package: "swift-cryptography"),
+            ],
+            swiftSettings: embeddedSettings
+        ),
+        .target(
             name: "TLS13",
             dependencies: [
+                "TLS13Core",
                 "CTLSNet",
-                .product(name: "CryptoCore", package: "swift-cryptography"),
+                .product(name: "CryptoX509", package: "swift-cryptography"),
                 .product(name: "ByteCodecs", package: "swift-cg"),
                 .product(name: "SIMDKit", package: "swift-simd"),
             ],
@@ -49,7 +61,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "TLS13LiveTest",
-            dependencies: ["TLS13"],
+            dependencies: ["TLS13Core", "TLS13"],
             swiftSettings: embeddedSettings
         ),
     ]

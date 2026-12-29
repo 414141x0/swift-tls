@@ -3,8 +3,9 @@
 
 import ByteCodecs
 import CTLSNet
-public import CryptoCore
+public import CryptoX509
 import SIMDKit
+public import TLS13Core
 
 /// Parsed HTTPS response returned by ``HTTPSClient``.
 public struct HTTPSResponse: Sendable {
@@ -46,7 +47,8 @@ public enum HTTPSClient {
         accessToken: String = "",
         jsonBody: [UInt8] = [],
         maxBytes: Int = 2 * 1024 * 1024,
-        trustStore: X509TrustStore = systemTrustStore
+        trustStore: X509TrustStore = systemTrustStore,
+        evaluationTime: Int64? = nil
     ) throws(TLS13Error) -> HTTPSResponse {
         var currentURL = url
         var currentMethod = method
@@ -54,7 +56,9 @@ public enum HTTPSClient {
 
         for _ in 0..<5 {
             guard let parsed = parseHTTPSURL(currentURL) else { throw .invalidURL }
-            var conn = try TLS13Connection(host: parsed.host, port: parsed.port, trustStore: trustStore)
+            let policy = CertificateTrustPolicy.tlsServer(hostname: parsed.host, evaluationTime: evaluationTime)
+            let config = TLSConfiguration(hostname: parsed.host, trustStore: trustStore, trustPolicy: policy)
+            var conn = try TLS13Connection(configuration: config, port: parsed.port)
 
             let reqBytes = buildHTTPRequest(
                 method: currentMethod,
