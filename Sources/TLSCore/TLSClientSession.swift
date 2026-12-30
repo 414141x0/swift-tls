@@ -6,6 +6,7 @@
 
 public import CryptoCore
 public import CryptoX509
+import NetTypes
 public import TLSTypes
 
 /// Pure sans-I/O RFC 8446 TLS 1.3 client state machine (`~Copyable`).
@@ -40,6 +41,8 @@ public struct TLSClientSession: ~Copyable {
     private var activeGroup: TLSKeyExchangeGroup = .x25519
     private var negotiatedSuite: TLSCipherSuite = .aes128GCMSHA256
     private var negotiatedALPN: String? = nil
+    private var clientRecords = 0
+    private var retrySuite: TLSCipherSuite? = nil
     private var serverCerts: [X509Certificate] = []
     private var pendingCertFullMsg: [UInt8] = []
     private var pendingCapabilityToken: TLSCapabilityToken? = nil
@@ -262,11 +265,6 @@ public struct TLSClientSession: ~Copyable {
         let recType = record[0]
         let recLen = (Int(record[3]) &<< 8) | Int(record[4])
         guard recLen == record.count &- 5 else { throw .handshakeProtocolError }
-        if recType == 0x14 { return 0 }
-        if recType == 0x15 {
-            if recLen >= 2 && record[6] == 0 { state = .closed; wipeAllSecrets(); return 0 }
-            throw .alert(level: recLen >= 1 ? record[5] : 2, code: recLen >= 2 ? record[6] : 0)
-        }
         guard recType == 0x17 else { throw .handshakeProtocolError }
 
         let aad5 = record.extracting(0..<5)
@@ -313,6 +311,9 @@ public struct TLSClientSession: ~Copyable {
         while pos < plaintext.count {
             let n = min(maxChunk, plaintext.count &- pos)
             let chunk = plaintext.extracting(pos..<(pos &+ n))
+            // AES-GCM is for some 24 million records with one key.
+            clientRecords &+= 1
+            if clientRecords & 0xFF_FFFF == 0 { try initiateKeyUpdate() }
             let record = try sealClientApp(contentType: 0x17, plaintext: chunk)
             outboundBuffer += record
             pos &+= n
@@ -342,20 +343,25 @@ public struct TLSClientSession: ~Copyable {
 
     private mutating func stepServerHello() throws(TLSError) -> TLSInboundEvent {
         while true {
-            if let msg = Self.popHandshakeMessage(from: &plaintextHSBuffer) {
+            if let msg = try Self.popHandshakeMessage(from: &plaintextHSBuffer) {
                 guard msg.msgType == 0x02 else { throw .handshakeProtocolError }
-                let parsedSH = try Self.parseServerHello(msg.body.span)
+                let parsedSH = try Self.parseServerHello(msg.body.span, sessionID: legacySessionID)
 
                 if parsedSH.isHelloRetryRequest {
                     guard state == .awaitingServerHello else { throw .handshakeProtocolError }
                     transcript.applyHelloRetrySyntheticHash()
                     transcript.update(msg.fullMessage.span)
 
-                    let requestedRaw = parsedSH.selectedGroup != 0 ? parsedSH.selectedGroup : TLSKeyExchangeGroup.x25519.rawValue
-                    guard let requestedGroup = TLSKeyExchangeGroup(rawValue: requestedRaw) else {
-                        throw .handshakeProtocolError
-                    }
+                    // It has to change something: ask for a group that was offered but not sent, or give a cookie.
+                    guard configuration.cipherSuites.contains(parsedSH.cipherSuite) else { throw .unsupportedCipherSuite }
+                    let isGroupAsked = parsedSH.selectedGroup != 0
+                    guard isGroupAsked || parsedSH.cookie != nil,
+                          let requestedGroup = isGroupAsked ? TLSKeyExchangeGroup(rawValue: parsedSH.selectedGroup) : .x25519,
+                          !isGroupAsked || requestedGroup == .secp256r1 || requestedGroup == .secp384r1
+                    else { throw .handshakeProtocolError }
                     activeGroup = requestedGroup
+                    retrySuite = parsedSH.cipherSuite
+                    pqHybridPrivate = nil
 
                     var nextPubBytes: [UInt8] = []
                     switch requestedGroup {
@@ -407,6 +413,10 @@ public struct TLSClientSession: ~Copyable {
                 guard let selectedGrp = TLSKeyExchangeGroup(rawValue: parsedSH.selectedGroup) else {
                     throw .handshakeProtocolError
                 }
+                // After a retry it is what the retry said, and nothing else.
+                if let retrySuite { guard suite == retrySuite, selectedGrp == activeGroup else { throw .handshakeProtocolError } }
+                // The keys change here, so nothing sent without them may follow.
+                guard plaintextHSBuffer.isEmpty else { throw .handshakeProtocolError }
                 activeGroup = selectedGrp
                 negotiatedSuite = suite
                 transcript.usesSHA384 = suite.usesSHA384
@@ -465,7 +475,10 @@ public struct TLSClientSession: ~Copyable {
             guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxPlaintextLength) else {
                 return .needMoreData
             }
-            if rec.contentType == 0x14 { continue }
+            if rec.contentType == 0x14 {
+                guard rec.body == [1] else { throw .handshakeProtocolError }
+                continue
+            }
             if rec.contentType == 0x15 {
                 throw .alert(level: rec.body.first ?? 2, code: rec.body.count > 1 ? rec.body[1] : 0)
             }
@@ -476,11 +489,12 @@ public struct TLSClientSession: ~Copyable {
 
     private mutating func stepEncryptedHandshake() throws(TLSError) -> TLSInboundEvent {
         while true {
-            if let msg = Self.popHandshakeMessage(from: &decryptedHSBuffer) {
+            if let msg = try Self.popHandshakeMessage(from: &decryptedHSBuffer) {
                 switch msg.msgType {
                 case 0x08: // EncryptedExtensions
                     guard state == .awaitingEncryptedExtensions else { throw .handshakeProtocolError }
                     negotiatedALPN = try Self.parseEncryptedExtensionsALPN(msg.body.span)
+                    if let negotiatedALPN { guard configuration.alpnProtocols.contains(negotiatedALPN) else { throw .handshakeProtocolError } }
                     transcript.update(msg.fullMessage.span)
                     state = .awaitingCertificate
                     return .handshakeProgress
@@ -526,7 +540,8 @@ public struct TLSClientSession: ~Copyable {
                     return .handshakeProgress
 
                 case 0x14: // Server Finished
-                    guard state == .awaitingServerFinished else { throw .handshakeProtocolError }
+                    // The keys change after it, so nothing may follow in the same record.
+                    guard state == .awaitingServerFinished, decryptedHSBuffer.isEmpty else { throw .handshakeProtocolError }
                     guard let sHSSecret = serverHSSecret.take(),
                           let cHSSecret = clientHSSecret.take(),
                           let hsSec = handshakeSecret.take()
@@ -648,7 +663,10 @@ public struct TLSClientSession: ~Copyable {
             guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxCiphertextPayloadLength) else {
                 return .needMoreData
             }
-            if rec.contentType == 0x14 { continue }
+            if rec.contentType == 0x14 {
+                guard rec.body == [1] else { throw .handshakeProtocolError }
+                continue
+            }
             if rec.contentType == 0x15 {
                 throw .alert(level: rec.body.first ?? 2, code: rec.body.count > 1 ? rec.body[1] : 0)
             }
@@ -668,20 +686,13 @@ public struct TLSClientSession: ~Copyable {
             guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxCiphertextPayloadLength) else {
                 return .needMoreData
             }
-            if rec.contentType == 0x14 { continue }
-            if rec.contentType == 0x15 {
-                if rec.body.count >= 2 && rec.body[1] == 0 {
-                    state = .closed
-                    wipeAllSecrets()
-                    return .closeNotify
-                }
-                throw .alert(level: rec.body.first ?? 2, code: rec.body.count > 1 ? rec.body[1] : 0)
-            }
+            // Everything is encrypted now. An alert that isn't can be from anybody, who would like this to look finished.
             guard rec.contentType == 0x17 else { throw .handshakeProtocolError }
 
             let (innerType, pt) = try openServerApp(aad5: rec.header.span, payload: rec.body.span)
             switch innerType {
             case 0x17:
+                guard decryptedHSBuffer.isEmpty else { throw .handshakeProtocolError }
                 if !pt.isEmpty { return .applicationData(pt) }
             case 0x16:
                 try handlePostHandshake(pt.span)
@@ -698,24 +709,16 @@ public struct TLSClientSession: ~Copyable {
         }
     }
 
+    /// What comes after the handshake. A message can be in several records.
     private mutating func handlePostHandshake(_ bytes: borrowing Span<UInt8>) throws(TLSError) {
-        var pos = 0
-        while pos &+ 4 <= bytes.count {
-            let msgType = bytes[pos]
-            let msgLen = (Int(bytes[pos &+ 1]) &<< 16) | (Int(bytes[pos &+ 2]) &<< 8) | Int(bytes[pos &+ 3])
-            guard pos &+ 4 &+ msgLen <= bytes.count else { break }
-            let body = bytes.extracting((pos &+ 4)..<(pos &+ 4 &+ msgLen))
-
-            if msgType == 0x18 && msgLen == 1 { // KeyUpdate (RFC 8446 §4.6.3)
-                let req = body[0]
-                guard req == 0 || req == 1 else { throw .handshakeProtocolError }
+        decryptedHSBuffer.append(addingCapacity: bytes.count) { for i in bytes.indices { $0.append(bytes[i]) } }
+        while let msg = try Self.popHandshakeMessage(from: &decryptedHSBuffer) {
+            let msgType = msg.msgType, body = msg.body.span
+            if msgType == 0x18 { // KeyUpdate (RFC 8446 §4.6.3)
+                // The keys change after it, so it is the last in its record.
+                guard body.count == 1, body[0] <= 1, decryptedHSBuffer.isEmpty else { throw .handshakeProtocolError }
                 updateServerAppKeys()
-                if req == 1 {
-                    let reply: InlineArray<5, UInt8> = [0x18, 0x00, 0x00, 0x01, 0x00]
-                    let rec = try sealClientApp(contentType: 0x16, plaintext: reply.span)
-                    outboundBuffer += rec
-                    updateClientAppKeys()
-                }
+                if body[0] == 1 { try initiateKeyUpdate() }
             } else if msgType == 0x04 && body.count >= 13 { // NewSessionTicket (RFC 8446 §4.6.1)
                 let lifetime = (UInt32(body[0]) &<< 24) | (UInt32(body[1]) &<< 16) | (UInt32(body[2]) &<< 8) | UInt32(body[3])
                 let ageAdd = (UInt32(body[4]) &<< 24) | (UInt32(body[5]) &<< 16) | (UInt32(body[6]) &<< 8) | UInt32(body[7])
@@ -746,8 +749,9 @@ public struct TLSClientSession: ~Copyable {
                         )
                     }
                 }
+            } else {
+                throw .handshakeProtocolError
             }
-            pos &+= 4 &+ msgLen
         }
     }
 
@@ -885,9 +889,11 @@ public struct TLSClientSession: ~Copyable {
         SymmetricKey(data: key.span)
     }
 
-    private static func popHandshakeMessage(from buffer: inout [UInt8]) -> HandshakeMessage? {
+    private static func popHandshakeMessage(from buffer: inout [UInt8]) throws(TLSError) -> HandshakeMessage? {
         guard buffer.count >= 4 else { return nil }
         let len = (Int(buffer[1]) &<< 16) | (Int(buffer[2]) &<< 8) | Int(buffer[3])
+        // Long chains of certificates have some 10 KB.
+        guard len <= 1 &<< 17 else { throw .recordTooLarge }
         guard buffer.count >= 4 &+ len else { return nil }
         let full = Array(buffer[0..<(4 &+ len)])
         let body = Array(buffer[4..<(4 &+ len)])
@@ -936,7 +942,7 @@ public struct TLSClientSession: ~Copyable {
         var exts: [UInt8] = []
 
         // 1. SNI (0x0000)
-        if !configuration.hostname.isEmpty {
+        if !configuration.hostname.isEmpty, IPAddress(configuration.hostname) == nil {
             let hostBytes = [UInt8](configuration.hostname.utf8)
             appendU16(0x0000, to: &exts)
             appendU16(UInt16(hostBytes.count &+ 5), to: &exts)
@@ -1033,14 +1039,14 @@ public struct TLSClientSession: ~Copyable {
         let cookie: [UInt8]?
     }
 
-    private static func parseServerHello(_ b: borrowing Span<UInt8>) throws(TLSError) -> ParsedServerHello {
+    private static func parseServerHello(_ b: borrowing Span<UInt8>, sessionID: [UInt8]) throws(TLSError) -> ParsedServerHello {
         guard b.count >= 38 else { throw .handshakeProtocolError }
         let randomSpan = b.extracting(2..<34)
         let isHRR = constantTimeEqual(randomSpan, hrrRandom.span)
 
         let sessLen = Int(b[34])
         var pos = 35 &+ sessLen
-        guard pos &+ 5 <= b.count else { throw .handshakeProtocolError }
+        guard pos &+ 5 <= b.count, b[0] == 3, b[1] == 3, constantTimeEqual(b.extracting(35..<pos), sessionID.span), b[pos &+ 2] == 0 else { throw .handshakeProtocolError }
         let csRaw = (UInt16(b[pos]) &<< 8) | UInt16(b[pos &+ 1])
         guard let suite = TLSCipherSuite(rawValue: csRaw) else { throw .unsupportedCipherSuite }
         pos &+= 3
@@ -1048,7 +1054,7 @@ public struct TLSClientSession: ~Copyable {
         let extTotal = (Int(b[pos]) &<< 8) | Int(b[pos &+ 1])
         pos &+= 2
         let extEnd = pos &+ extTotal
-        guard extEnd <= b.count else { throw .handshakeProtocolError }
+        guard extEnd == b.count else { throw .handshakeProtocolError }
 
         var isTLS13 = false
         var selectedGroup: UInt16 = 0
@@ -1134,7 +1140,7 @@ public struct TLSClientSession: ~Copyable {
         let listLen = (Int(b[pos]) &<< 16) | (Int(b[pos &+ 1]) &<< 8) | Int(b[pos &+ 2])
         pos &+= 3
         let listEnd = pos &+ listLen
-        guard listEnd <= b.count else { throw .handshakeProtocolError }
+        guard ctxLen == 0, listEnd == b.count else { throw .handshakeProtocolError }
 
         var certs: [X509Certificate] = []
         while pos &+ 3 <= listEnd {
@@ -1144,10 +1150,14 @@ public struct TLSClientSession: ~Copyable {
             let certDER = b.extracting(pos..<(pos &+ certLen))
             if let parsed = X509Certificate(der: certDER) {
                 certs.append(parsed)
+            } else if certs.isEmpty {
+                // The first is the server's own. Another one mustn't take its place.
+                throw .certificateVerificationFailed
             }
             pos &+= certLen
             let extLen = (Int(b[pos]) &<< 8) | Int(b[pos &+ 1])
             pos &+= 2 &+ extLen
+            guard pos <= listEnd else { throw .handshakeProtocolError }
         }
         guard !certs.isEmpty else { throw .certificateVerificationFailed }
         return certs

@@ -5,6 +5,7 @@
 // ZERO curl, ZERO URLSession, ZERO Apple frameworks, ZERO external dependencies.
 
 import ASN1
+import ByteCodecs
 import CryptoCore
 import CryptoX509
 import NetTypes
@@ -440,6 +441,59 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
             fail("hachyderm.io TLS 1.3 failed: \(error.label)")
         }
 
-        print("PURE EMBEDDED SWIFT TLSTypes + TLSCore + TLS LIVE INTERNET VERIFICATION: ALL PASSED!")
+        // 7. Pure Embedded Swift RFC 6455 WebSocket Codec + 16-Byte SIMD XOR Masking + Live Discord Gateway WSS + ZlibStream!
+        do {
+            let sampleKey = "dGhlIHNhbXBsZSBub25jZQ=="
+            let accept = String(decoding: WebSocketCodec.computeAcceptKey(for: sampleKey.utf8Span.span), as: UTF8.self)
+            expect(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 §1.3 Sec-WebSocket-Accept mismatch")
+
+            let msg = "SIMD16 WebSocket masking roundtrip verification payload across 64+ bytes of UTF-8 text!!"
+            let mask: InlineArray<4, UInt8> = [0x37, 0xFA, 0x21, 0x3D]
+            let wire = WebSocketCodec.encodeFrame(opcode: .text, payload: msg.utf8Span.span, fin: true, maskKey: mask)
+            var dec = WebSocketFrameDecoder(isServer: true)
+            // Feed in tiny 7-byte fragments to stress incremental parsing
+            var off = 0
+            var parsed: WebSocketFrame? = nil
+            while off < wire.count {
+                let end = min(wire.count, off &+ 7)
+                dec.feed(wire.span.extracting(off..<end))
+                if let f = try! dec.nextFrame() { parsed = f }
+                off = end
+            }
+            guard let f = parsed else { fail("Failed to decode fragmented WebSocket frame") }
+            expect(f.fin && f.opcode == .text, "Decoded WebSocket frame header mismatch")
+            expect(String(decoding: f.payload, as: UTF8.self) == msg, "Decoded WebSocket SIMD-unmasked payload mismatch")
+            print("PASS: RFC 6455 WebSocketCodec + 16-byte NEON SIMD XOR masking + fragmented decode")
+
+            // Live Discord Gateway v10 WSS + ZlibStream (`compress=zlib-stream`) Op 10 HELLO verification!
+            var ws = try WebSocketConnection(url: "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream")
+            var zlib = ZlibStream()
+            var helloJSON = ""
+            for _ in 0..<5 {
+                if let m = try ws.receive(timeoutMilliseconds: 5000) {
+                    switch m {
+                    case .binary(let raw):
+                        if let inflated = try zlib.decompress(raw.span) {
+                            helloJSON = String(decoding: inflated, as: UTF8.self)
+                            break
+                        }
+                    case .text(let s):
+                        helloJSON = s
+                        break
+                    case .close(let code, let reason):
+                        fail("Discord Gateway closed prematurely: \(code) \(reason)")
+                    }
+                    if !helloJSON.isEmpty { break }
+                }
+            }
+            let wsInfo = ws.connectionInfo
+            ws.close(code: .normalClosure)
+            expect(helloJSON.utf8.count > 20, "Expected Discord Gateway Op 10 HELLO JSON")
+            print("LIVE Discord Gateway WSS + ZlibStream: suite=0x\(String(wsInfo.cipherSuite.rawValue, radix: 16)) | HELLO=\(helloJSON)")
+        } catch {
+            fail("Live WebSocket / Discord Gateway verification failed")
+        }
+
+        print("PURE EMBEDDED SWIFT TLSTypes + TLSCore + TLS + WEBSOCKET LIVE INTERNET VERIFICATION: ALL PASSED!")
     }
 }

@@ -54,6 +54,20 @@ public struct TCPConnection: ~Copyable {
         }
     }
 
+    /// Waits up to `timeoutMilliseconds` for readable socket bytes (`-1` waits indefinitely).
+    /// Returns `true` if `readSome` can proceed immediately without blocking, `false` on timeout.
+    public borrowing func pollReadable(timeoutMilliseconds: Int32) throws(TLSError) -> Bool {
+        let r = tls_fd_poll(fd, timeoutMilliseconds)
+        if r == 0 { return false }
+        guard r > 0 else { throw .ioError }
+        return true
+    }
+
+    /// Configures socket-level receive and send timeouts (`0` disables the timeout for long-lived streams).
+    public borrowing func setTimeouts(readMilliseconds: Int32, writeMilliseconds: Int32) {
+        tls_tcp_set_timeouts(fd, readMilliseconds, writeMilliseconds)
+    }
+
     public consuming func close() {
         if fd >= 0 { tls_fd_close(fd) }
         discard self
@@ -72,6 +86,8 @@ public struct TLSConnection: ~Copyable {
     private var session: TLSClientSession
     private var ioScratch: [UInt8]
     private var peerClosed: Bool = false
+    /// Whether the other side said that this was all. If it is closed without that, something can be missing, since anybody on the way can cut a connection.
+    public private(set) var isClosedProperly = false
 
     /// Negotiated TLS 1.3 session metadata (cipher suite, ALPN, key-exchange group, hostname).
     public let connectionInfo: TLSConnectionInfo
@@ -90,6 +106,10 @@ public struct TLSConnection: ~Copyable {
     /// Connects to `configuration.hostname:port` and drives the sans-I/O ``TLSClientSession`` handshake to completion.
     @inline(never)
     public init(configuration: TLSConfiguration, port: UInt16 = 443) throws(TLSError) {
+        // The session has no clock. Without a time here, certificates that ran out would be right.
+        var configuration = configuration
+        if configuration.trustPolicy.evaluationTime == nil { configuration.trustPolicy.evaluationTime = tls_wall_time_seconds() }
+        if configuration.trustPolicy.hostname == nil { configuration.trustPolicy.hostname = configuration.hostname }
         let tcp = try TCPConnection(host: configuration.hostname, port: port)
         var session = TLSClientSession(configuration: configuration)
         var scratch = [UInt8](repeating: 0, count: 16384)
@@ -154,32 +174,37 @@ public struct TLSConnection: ~Copyable {
         try flushOutbound()
     }
 
-    /// Reads the next decrypted application data chunk (returns empty array on clean EOF / `close_notify`).
-    public mutating func readChunk() throws(TLSError) -> [UInt8] {
-        if peerClosed { return [] }
-        while true {
+    /// The next data, or nothing at the end: see ``isClosedProperly``.
+    public mutating func readChunk() throws(TLSError) -> [UInt8] { try read(timeout: nil) ?? [] }
+
+    /// Configures socket-level receive and send timeouts (`0` disables timeouts for persistent WebSockets).
+    public borrowing func setTimeouts(readMilliseconds: Int32, writeMilliseconds: Int32) {
+        tcp.setTimeouts(readMilliseconds: readMilliseconds, writeMilliseconds: writeMilliseconds)
+    }
+
+    /// The next data, nothing at the end, or nil if none came within this time (-1 is forever).
+    public mutating func readChunk(timeoutMilliseconds: Int32) throws(TLSError) -> [UInt8]? { try read(timeout: timeoutMilliseconds) }
+
+    private mutating func read(timeout: Int32?) throws(TLSError) -> [UInt8]? {
+        let end = timeout.map { $0 < 0 ? Int64.max : tls_monotonic_ms() &+ Int64($0) }
+        while !peerClosed {
             let event = try session.step()
-            if session.hasPendingOutbound {
-                try flushOutbound()
-            }
+            try flushOutbound()
             switch event {
-            case .applicationData(let data):
-                return data
-            case .closeNotify:
-                peerClosed = true
-                return []
-            case .handshakeProgress, .handshakeComplete, .capabilityRequired:
-                continue
+            case .applicationData(let data): return data
+            case .closeNotify: peerClosed = true; isClosedProperly = true
+            case .handshakeProgress, .handshakeComplete, .capabilityRequired: continue
             case .needMoreData:
-                var ms = ioScratch.mutableSpan
-                let n = try tcp.readSome(into: &ms)
-                if n == 0 {
-                    peerClosed = true
-                    return []
+                if let end {
+                    let left = end == .max ? -1 : Int32(clamping: max(0, end &- tls_monotonic_ms()))
+                    guard try tcp.pollReadable(timeoutMilliseconds: left) else { return nil }
                 }
-                session.feedInbound(ioScratch.span.extracting(first: n))
+                var room = ioScratch.mutableSpan
+                let n = try tcp.readSome(into: &room)
+                if n == 0 { peerClosed = true } else { session.feedInbound(ioScratch.span.extracting(first: n)) }
             }
         }
+        return []
     }
 
     /// Initiates an RFC 8446 §4.6.3 `KeyUpdate` over the active TLS 1.3 connection.

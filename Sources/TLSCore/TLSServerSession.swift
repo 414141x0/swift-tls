@@ -186,12 +186,39 @@ public struct TLSServerSession: ~Copyable {
 
     /// Zero-allocation application record decrypt directly into caller-owned `output`.
     public mutating func openApplicationRecord(_ record: borrowing Span<UInt8>, into output: inout MutableSpan<UInt8>) throws(TLSError) -> Int {
-        guard state == .connected, record.count >= 5, var st = clientApp.take() else { throw .invalidState }
+        guard state == .connected, record.count >= 5, record[0] == 0x17, (Int(record[3]) &<< 8) | Int(record[4]) == record.count &- 5, var st = clientApp.take() else { throw .invalidState }
         let (innerType, n) = try st.openRecord(aad5: record.extracting(0..<5), payload: record.extracting(5..<record.count), into: &output)
         clientApp = consume st
         if innerType == 0x15 && n >= 2 && output[1] == 0 { state = .closed; wipeAll(); return 0 }
-        guard innerType == 0x17 else { return 0 }
+        if innerType == 0x16 { try takeNewKeys(output.span.extracting(first: n)); return 0 }
+        guard innerType == 0x17 else { throw .handshakeProtocolError }
         return n
+    }
+
+    /// Says that this was all, and forgets the keys. `output` needs 24 bytes.
+    public mutating func sealCloseNotify(into output: inout MutableSpan<UInt8>) throws(TLSError) -> Int {
+        guard state == .connected, var st = serverApp.take() else { throw .invalidState }
+        let alert: InlineArray<2, UInt8> = [1, 0]
+        let n = try st.sealRecord(contentType: 0x15, plaintext: alert.span, into: &output)
+        st.wipe()
+        state = .closed
+        wipeAll()
+        return n
+    }
+
+    /// A client may only send one thing after the handshake: that its keys change, and maybe that ours should.
+    private mutating func takeNewKeys(_ message: borrowing Span<UInt8>) throws(TLSError) {
+        guard message.count == 5, message[0] == 0x18, message[1] == 0, message[2] == 0, message[3] == 1, message[4] <= 1,
+              var theirs = clientApp.take(), var ours = serverApp.take()
+        else { throw .handshakeProtocolError }
+        theirs.updateKeys()
+        clientApp = consume theirs
+        if message[4] == 1 {
+            let reply: InlineArray<5, UInt8> = [0x18, 0, 0, 1, 0]
+            outboundBuffer += try ours.sealRecord(contentType: 0x16, plaintext: reply.span)
+            ours.updateKeys()
+        }
+        serverApp = consume ours
     }
 
     private mutating func stepInternal() throws(TLSError) -> TLSInboundEvent {
@@ -203,13 +230,14 @@ public struct TLSServerSession: ~Copyable {
         case .awaitingClientFinished: return try stepClientFinished()
         case .connected:
             guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxCiphertextPayloadLength) else { return .needMoreData }
-            if rec.contentType == 0x14 { return .handshakeProgress }
             guard rec.contentType == 0x17, var st = clientApp.take() else { throw .handshakeProtocolError }
             let (innerType, pt) = try st.openRecord(aad5: rec.header.span, payload: rec.body.span)
             clientApp = consume st
             if innerType == 0x17 { return .applicationData(pt) }
             if innerType == 0x15 && pt.count >= 2 && pt[1] == 0 { state = .closed; wipeAll(); return .closeNotify }
-            throw .handshakeProtocolError
+            guard innerType == 0x16 else { throw .handshakeProtocolError }
+            try takeNewKeys(pt.span)
+            return .handshakeProgress
         }
     }
 
@@ -217,7 +245,7 @@ public struct TLSServerSession: ~Copyable {
         guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxPlaintextLength) else { return .needMoreData }
         guard rec.contentType == 0x16, rec.body.count >= 4, rec.body[0] == 0x01 else { throw .handshakeProtocolError }
         let msgLen = (Int(rec.body[1]) &<< 16) | (Int(rec.body[2]) &<< 8) | Int(rec.body[3])
-        guard rec.body.count >= 4 &+ msgLen else { throw .handshakeProtocolError }
+        guard rec.body.count == 4 &+ msgLen else { throw .handshakeProtocolError }
         let chFull = Array(rec.body[0..<(4 &+ msgLen)])
         let chBody = chFull.span.extracting(4..<chFull.count)
         transcript.update(chFull.span)
@@ -226,7 +254,7 @@ public struct TLSServerSession: ~Copyable {
         guard chBody.count >= 38 else { throw .handshakeProtocolError }
         let sidLen = Int(chBody[34])
         var pos = 35 &+ sidLen
-        guard pos &+ 2 <= chBody.count else { throw .handshakeProtocolError }
+        guard sidLen <= 32, pos &+ 2 <= chBody.count else { throw .handshakeProtocolError }
         let legacySID = [UInt8](capacity: sidLen) { out in for i in 0..<sidLen { out.append(chBody[35 &+ i]) } }
         let csLen = (Int(chBody[pos]) &<< 8) | Int(chBody[pos &+ 1]); pos &+= 2
         guard pos &+ csLen &+ 2 <= chBody.count else { throw .handshakeProtocolError }
@@ -266,7 +294,7 @@ public struct TLSServerSession: ~Copyable {
             } else if extType == 0x002B && extLen >= 3 { // supported_versions
                 let vLen = Int(chBody[pos])
                 var vp = pos &+ 1
-                while vp &+ 1 < pos &+ 1 &+ vLen {
+                while vp &+ 1 < pos &+ min(1 &+ vLen, extLen) {
                     if ((UInt16(chBody[vp]) &<< 8) | UInt16(chBody[vp &+ 1])) == 0x0304 { supportsTLS13 = true }
                     vp &+= 2
                 }
@@ -405,8 +433,11 @@ public struct TLSServerSession: ~Copyable {
 
         var flight1 = eeMsg
         flight1 += certMsg
-        let encRec = try sHSTraffic.sealRecord(contentType: 0x16, plaintext: flight1.span)
-        outboundBuffer += encRec
+        // Long chains need more than one record.
+        for start in stride(from: 0, to: flight1.count, by: TLSTrafficState.maxPlaintextLength) {
+            let piece = flight1.span.extracting(start..<min(flight1.count, start &+ TLSTrafficState.maxPlaintextLength))
+            outboundBuffer += try sHSTraffic.sealRecord(contentType: 0x16, plaintext: piece)
+        }
 
         // Build CertificateVerify content to sign & suspend for capability response
         let preCVHash = transcript.currentHash()
@@ -434,8 +465,9 @@ public struct TLSServerSession: ~Copyable {
         while true {
             if decryptedHSBuffer.count >= 4 {
                 let len = (Int(decryptedHSBuffer[1]) &<< 16) | (Int(decryptedHSBuffer[2]) &<< 8) | Int(decryptedHSBuffer[3])
+                guard len <= 48 else { throw .handshakeProtocolError }
                 if decryptedHSBuffer.count >= 4 &+ len {
-                    guard decryptedHSBuffer[0] == 0x14 else { throw .handshakeProtocolError }
+                    guard decryptedHSBuffer[0] == 0x14, decryptedHSBuffer.count == 4 &+ len else { throw .handshakeProtocolError }
                     let body = Array(decryptedHSBuffer[4..<(4 &+ len)])
                     decryptedHSBuffer.removeFirst(4 &+ len)
                     guard let cHSSec = clientHSSecret.take() else { throw .invalidState }
@@ -463,7 +495,10 @@ public struct TLSServerSession: ~Copyable {
                 }
             }
             guard let rec = try popRawRecord(maxBodyLen: TLSTrafficState.maxCiphertextPayloadLength) else { return .needMoreData }
-            if rec.contentType == 0x14 { continue }
+            if rec.contentType == 0x14 {
+                guard rec.body == [1] else { throw .handshakeProtocolError }
+                continue
+            }
             guard rec.contentType == 0x17, var cHS = clientHS.take() else { throw .handshakeProtocolError }
             let (innerType, pt) = try cHS.openRecord(aad5: rec.header.span, payload: rec.body.span)
             clientHS = consume cHS
