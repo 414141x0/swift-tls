@@ -11,6 +11,7 @@
 #include <lifetimebound.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <ptrcheck.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -89,6 +90,29 @@ static inline long tls_fd_read(int fd, void *__sized_by(n) buf __noescape, long 
     long r;
     do { r = read(fd, buf, (size_t)n); } while (r < 0 && errno == EINTR);
     return r;
+}
+
+/// Polls `fd` for readability (`POLLIN`) up to `timeout_ms` milliseconds (`-1` waits indefinitely).
+/// Returns `> 0` when readable/EOF, `0` on timeout, `< 0` on error.
+static inline int tls_fd_poll(int fd, int timeout_ms) {
+    if (fd < 0) return -1;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r;
+    do { r = poll(&pfd, 1, timeout_ms); } while (r < 0 && errno == EINTR);
+    if (r > 0 && (pfd.revents & (POLLERR | POLLNVAL))) return -1;
+    return r;
+}
+
+/// Updates socket receive and send timeouts in milliseconds (`0` disables the socket timeout).
+static inline void tls_tcp_set_timeouts(int fd, int rcv_ms, int snd_ms) {
+    if (fd < 0) return;
+    struct timeval rtv = {.tv_sec = rcv_ms / 1000, .tv_usec = (rcv_ms % 1000) * 1000};
+    struct timeval stv = {.tv_sec = snd_ms / 1000, .tv_usec = (snd_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 }
 
 static inline void tls_fd_close(int fd) {

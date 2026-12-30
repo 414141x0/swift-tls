@@ -61,6 +61,8 @@ let package = Package(
                 "TLSTypes",
                 "TLSCore",
                 "CTLSNet",
+                .product(name: "ASN1", package: "swift-cryptography"),
+                .product(name: "CryptoCore", package: "swift-cryptography"),
                 .product(name: "CryptoX509", package: "swift-cryptography"),
                 .product(name: "ByteCodecs", package: "swift-cg"),
                 .product(name: "SIMDKit", package: "swift-simd"),
@@ -69,7 +71,12 @@ let package = Package(
         ),
         .executableTarget(
             name: "TLSLiveTest",
-            dependencies: ["TLSTypes", "TLSCore", "TLS"],
+            dependencies: [
+                "TLSTypes",
+                "TLSCore",
+                "TLS",
+                .product(name: "ByteCodecs", package: "swift-cg"),
+            ],
             swiftSettings: embeddedSettings
         ),
     ]

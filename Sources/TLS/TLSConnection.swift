@@ -54,6 +54,20 @@ public struct TCPConnection: ~Copyable {
         }
     }
 
+    /// Waits up to `timeoutMilliseconds` for readable socket bytes (`-1` waits indefinitely).
+    /// Returns `true` if `readSome` can proceed immediately without blocking, `false` on timeout.
+    public borrowing func pollReadable(timeoutMilliseconds: Int32) throws(TLSError) -> Bool {
+        let r = tls_fd_poll(fd, timeoutMilliseconds)
+        if r == 0 { return false }
+        guard r > 0 else { throw .ioError }
+        return true
+    }
+
+    /// Configures socket-level receive and send timeouts (`0` disables the timeout for long-lived streams).
+    public borrowing func setTimeouts(readMilliseconds: Int32, writeMilliseconds: Int32) {
+        tls_tcp_set_timeouts(fd, readMilliseconds, writeMilliseconds)
+    }
+
     public consuming func close() {
         if fd >= 0 { tls_fd_close(fd) }
         discard self
@@ -171,6 +185,43 @@ public struct TLSConnection: ~Copyable {
             case .handshakeProgress, .handshakeComplete, .capabilityRequired:
                 continue
             case .needMoreData:
+                var ms = ioScratch.mutableSpan
+                let n = try tcp.readSome(into: &ms)
+                if n == 0 {
+                    peerClosed = true
+                    return []
+                }
+                session.feedInbound(ioScratch.span.extracting(first: n))
+            }
+        }
+    }
+
+    /// Configures socket-level receive and send timeouts (`0` disables timeouts for persistent WebSockets).
+    public borrowing func setTimeouts(readMilliseconds: Int32, writeMilliseconds: Int32) {
+        tcp.setTimeouts(readMilliseconds: readMilliseconds, writeMilliseconds: writeMilliseconds)
+    }
+
+    /// Reads the next decrypted application data chunk, waiting at most `timeoutMilliseconds` for wire data.
+    ///
+    /// - Returns: `nil` on poll timeout, `[]` on clean EOF / `close_notify`, or decrypted bytes.
+    public mutating func readChunk(timeoutMilliseconds: Int32) throws(TLSError) -> [UInt8]? {
+        if peerClosed { return [] }
+        while true {
+            let event = try session.step()
+            if session.hasPendingOutbound {
+                try flushOutbound()
+            }
+            switch event {
+            case .applicationData(let data):
+                return data
+            case .closeNotify:
+                peerClosed = true
+                return []
+            case .handshakeProgress, .handshakeComplete, .capabilityRequired:
+                continue
+            case .needMoreData:
+                let ready = try tcp.pollReadable(timeoutMilliseconds: timeoutMilliseconds)
+                if !ready { return nil }
                 var ms = ioScratch.mutableSpan
                 let n = try tcp.readSome(into: &ms)
                 if n == 0 {

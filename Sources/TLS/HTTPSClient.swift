@@ -8,12 +8,55 @@ import SIMDKit
 public import TLSCore
 public import TLSTypes
 
+/// A single HTTP/1.1 header name-value pair.
+public struct HTTPHeader: Equatable, Hashable, Sendable {
+    public let name: String
+    public let value: String
+
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+}
+
 /// Parsed HTTPS response returned by ``HTTPSClient``.
 public struct HTTPSResponse: Sendable {
     public let statusCode: Int
     public let body: [UInt8]
     public let location: String
     public let cipherSuite: TLSCipherSuite
+    public let headers: [HTTPHeader]
+
+    public init(
+        statusCode: Int,
+        body: [UInt8],
+        location: String,
+        cipherSuite: TLSCipherSuite,
+        headers: [HTTPHeader] = []
+    ) {
+        self.statusCode = statusCode
+        self.body = body
+        self.location = location
+        self.cipherSuite = cipherSuite
+        self.headers = headers
+    }
+
+    /// Returns the first response header value matching `name` (case-insensitive ASCII).
+    public func header(_ name: String) -> String? {
+        let needle = name.utf8Span.span
+        for h in headers {
+            let hs = h.name.utf8Span.span
+            guard hs.count == needle.count else { continue }
+            var match = true
+            for i in 0..<hs.count {
+                let a = (hs[i] >= 0x41 && hs[i] <= 0x5A) ? (hs[i] | 0x20) : hs[i]
+                let b = (needle[i] >= 0x41 && needle[i] <= 0x5A) ? (needle[i] | 0x20) : needle[i]
+                if a != b { match = false; break }
+            }
+            if match { return h.value }
+        }
+        return nil
+    }
 }
 
 /// Pure Embedded Swift HTTPS/1.1 client backed by ``TLSConnection``, ``X509TrustStore``,
@@ -39,34 +82,47 @@ public enum HTTPSClient {
         tls_wall_time_seconds()
     }
 
-    /// Executes an HTTPS/1.1 request (`GET`, `POST`, `DELETE`) over our pure Embedded Swift TLS 1.3 stack,
-    /// transparently handling chunked transfer encoding, `ByteCodecs` gzip/deflate decompression, and redirects.
+    /// Executes an HTTPS/1.1 request (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) with arbitrary
+    /// headers, raw `Authorization`, and custom `Content-Type` / body bytes over our pure
+    /// Embedded Swift TLS 1.3 stack.
     @inline(never)
-    public static func request(
+    public static func send(
         method: String = "GET",
         url: String,
-        accessToken: String = "",
-        jsonBody: [UInt8] = [],
-        maxBytes: Int = 2 * 1024 * 1024,
+        headers: [HTTPHeader] = [],
+        body: [UInt8] = [],
+        contentType: String = "application/json",
+        authorization: String = "",
+        userAgent: String = "SwiftTLS/1.0 (EmbeddedSwift)",
+        maxBytes: Int = 4 * 1024 * 1024,
         trustStore: X509TrustStore = systemTrustStore,
         evaluationTime: Int64? = nil
     ) throws(TLSError) -> HTTPSResponse {
         var currentURL = url
         var currentMethod = method
-        var currentBody = jsonBody
+        var currentBody = body
+        var currentAuth = authorization
 
         for _ in 0..<5 {
             guard let parsed = parseHTTPSURL(currentURL) else { throw .invalidURL }
             let policy = CertificateTrustPolicy.tlsServer(hostname: parsed.host, evaluationTime: evaluationTime)
-            let config = TLSConfiguration(hostname: parsed.host, trustStore: trustStore, trustPolicy: policy)
+            let config = TLSConfiguration(
+                hostname: parsed.host,
+                trustStore: trustStore,
+                trustPolicy: policy,
+                alpnProtocols: ["http/1.1"]
+            )
             var conn = try TLSConnection(configuration: config, port: parsed.port)
 
             let reqBytes = buildHTTPRequest(
                 method: currentMethod,
                 host: parsed.host,
                 path: parsed.path,
-                accessToken: accessToken,
-                jsonBody: currentBody
+                authorization: currentAuth,
+                userAgent: userAgent,
+                headers: headers,
+                body: currentBody,
+                contentType: contentType
             )
             try conn.writeAll(reqBytes.span)
 
@@ -85,6 +141,10 @@ public enum HTTPSClient {
                !parsedResp.location.isEmpty
             {
                 if parsedResp.location.hasPrefix("https://") {
+                    // Never leak credentials across origin redirects
+                    if let next = parseHTTPSURL(parsedResp.location), next.host != parsed.host {
+                        currentAuth = ""
+                    }
                     currentURL = parsedResp.location
                 } else if parsedResp.location.hasPrefix("/") {
                     currentURL = "https://\(parsed.host)\(parsedResp.location)"
@@ -102,10 +162,32 @@ public enum HTTPSClient {
         throw .tooManyRedirects
     }
 
+    /// Convenience HTTPS/1.1 request using Bearer `accessToken` and JSON payload.
+    @inline(never)
+    public static func request(
+        method: String = "GET",
+        url: String,
+        accessToken: String = "",
+        jsonBody: [UInt8] = [],
+        maxBytes: Int = 2 * 1024 * 1024,
+        trustStore: X509TrustStore = systemTrustStore,
+        evaluationTime: Int64? = nil
+    ) throws(TLSError) -> HTTPSResponse {
+        try send(
+            method: method,
+            url: url,
+            body: jsonBody,
+            contentType: "application/json",
+            authorization: accessToken.isEmpty ? "" : "Bearer \(accessToken)",
+            maxBytes: maxBytes,
+            trustStore: trustStore,
+            evaluationTime: evaluationTime
+        )
+    }
+
     // MARK: OAuth 2.0 Loopback Callback Helpers (Pure POSIX)
 
-    /// Opens an ephemeral loopback OAuth listener on `127.0.0.1:0`, launches the browser,
-    /// waits for Mastodon's redirect, and extracts the `?code=...` authorization code.
+    /// Opens an ephemeral loopback OAuth listener on `127.0.0.1:0`.
     public static func startLoopbackOAuthListener() -> (listenFD: Int32, port: UInt16)? {
         var portBuf = InlineArray<2, UInt8>(repeating: 0)
         var ms = portBuf.mutableSpan
@@ -116,7 +198,7 @@ public enum HTTPSClient {
         return (fd, port)
     }
 
-    /// Closes a loopback OAuth listener descriptor if it was not passed to ``waitForOAuthCode(listenFD:)``.
+    /// Closes a loopback OAuth listener descriptor if it was not passed to ``waitForOAuthCode(listenFD:appName:)``.
     public static func closeLoopbackListener(_ fd: Int32) {
         if fd >= 0 { tls_fd_close(fd) }
     }
@@ -131,9 +213,9 @@ public enum HTTPSClient {
 
     /// Waits for the OAuth redirect on `listenFD`, replies with a confirmation page, closes `listenFD`,
     /// and returns the extracted `code` query parameter if present.
-    public static func waitForOAuthCode(listenFD: Int32) -> String? {
+    public static func waitForOAuthCode(listenFD: Int32, appName: String = "App") -> String? {
         defer { tls_fd_close(listenFD) }
-        let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h2>Signed in to Masthain</h2><p>You can close this tab and return to Masthain.</p></body></html>"
+        let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h2>Signed in to \(appName)</h2><p>You can close this tab and return to \(appName).</p></body></html>"
         let htmlBytes = [UInt8](html.utf8)
         var reqBuf = [UInt8](repeating: 0, count: 4096)
         var ms = reqBuf.mutableSpan
@@ -212,24 +294,44 @@ public enum HTTPSClient {
         method: String,
         host: String,
         path: String,
-        accessToken: String,
-        jsonBody: [UInt8]
+        authorization: String,
+        userAgent: String,
+        headers: [HTTPHeader],
+        body: [UInt8],
+        contentType: String
     ) -> [UInt8] {
+        var hasUA = false
+        var hasAccept = false
+        var hasContentType = false
+        for h in headers {
+            let ns = h.name.utf8Span.span
+            if asciiEqualsCI(ns, "user-agent") { hasUA = true }
+            else if asciiEqualsCI(ns, "accept") { hasAccept = true }
+            else if asciiEqualsCI(ns, "content-type") { hasContentType = true }
+        }
+
         var req = "\(method) \(path) HTTP/1.1\r\n"
         req += "Host: \(host)\r\n"
-        req += "User-Agent: Masthain/1.0 (EmbeddedSwift-TLS)\r\n"
-        req += "Accept: application/json, image/*, video/*, audio/*, */*;q=0.8\r\n"
+        if !hasUA { req += "User-Agent: \(userAgent)\r\n" }
+        if !hasAccept { req += "Accept: application/json, image/*, video/*, audio/*, */*;q=0.8\r\n" }
         req += "Accept-Encoding: gzip\r\n"
-        if !accessToken.isEmpty {
-            req += "Authorization: Bearer \(accessToken)\r\n"
+        if !authorization.isEmpty {
+            req += "Authorization: \(authorization)\r\n"
         }
-        if !jsonBody.isEmpty {
-            req += "Content-Type: application/json\r\n"
-            req += "Content-Length: \(jsonBody.count)\r\n"
+        for h in headers {
+            req += "\(h.name): \(h.value)\r\n"
+        }
+        if !body.isEmpty {
+            if !hasContentType && !contentType.isEmpty {
+                req += "Content-Type: \(contentType)\r\n"
+            }
+            req += "Content-Length: \(body.count)\r\n"
+        } else if method == "POST" || method == "PUT" || method == "PATCH" {
+            req += "Content-Length: 0\r\n"
         }
         req += "Connection: close\r\n\r\n"
         var out = [UInt8](req.utf8)
-        if !jsonBody.isEmpty { out += jsonBody }
+        if !body.isEmpty { out += body }
         return out
     }
 
@@ -258,11 +360,13 @@ public enum HTTPSClient {
             status = status &* 10 &+ Int(c &- 0x30)
         }
 
-        // Parse relevant headers (Location, Transfer-Encoding, Content-Encoding)
+        // Parse headers (Location, Transfer-Encoding, Content-Encoding, plus full header list)
         var isChunked = false
         var isGzip = false
         var isDeflate = false
         var location = ""
+        var parsedHeaders: [HTTPHeader] = []
+        parsedHeaders.reserveCapacity(16)
 
         var lineStart = 0
         while lineStart < headerEnd &- 2 {
@@ -275,16 +379,21 @@ public enum HTTPSClient {
                 while valStart < line.count && (line[valStart] == 0x20 || line[valStart] == 0x09) { valStart &+= 1 }
                 let val = line.extracting(valStart..<line.count)
 
+                let nameStr = String(decoding: [UInt8](capacity: name.count) { out in
+                    for i in 0..<name.count { out.append(name[i]) }
+                }, as: UTF8.self)
+                let valStr = String(decoding: [UInt8](capacity: val.count) { out in
+                    for i in 0..<val.count { out.append(val[i]) }
+                }, as: UTF8.self)
+                parsedHeaders.append(HTTPHeader(name: nameStr, value: valStr))
+
                 if asciiEqualsCI(name, "transfer-encoding") && asciiContainsCI(val, "chunked") {
                     isChunked = true
                 } else if asciiEqualsCI(name, "content-encoding") {
                     if asciiContainsCI(val, "gzip") { isGzip = true }
                     else if asciiContainsCI(val, "deflate") { isDeflate = true }
                 } else if asciiEqualsCI(name, "location") {
-                    let locBytes = [UInt8](capacity: val.count) { out in
-                        for i in 0..<val.count { out.append(val[i]) }
-                    }
-                    location = String(decoding: locBytes, as: UTF8.self)
+                    location = valStr
                 }
             }
             lineStart = lineEnd &+ 2
@@ -311,7 +420,13 @@ public enum HTTPSClient {
             }
         }
 
-        return HTTPSResponse(statusCode: status, body: payload, location: location, cipherSuite: cipherSuite)
+        return HTTPSResponse(
+            statusCode: status,
+            body: payload,
+            location: location,
+            cipherSuite: cipherSuite,
+            headers: parsedHeaders
+        )
     }
 
     private static func decodeChunked(_ s: borrowing Span<UInt8>) -> [UInt8] {
