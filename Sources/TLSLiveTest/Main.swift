@@ -450,7 +450,7 @@ private func makeSelfSignedEd25519Cert(key: borrowing Ed25519.Signing.PrivateKey
             let msg = "SIMD16 WebSocket masking roundtrip verification payload across 64+ bytes of UTF-8 text!!"
             let mask: InlineArray<4, UInt8> = [0x37, 0xFA, 0x21, 0x3D]
             let wire = WebSocketCodec.encodeFrame(opcode: .text, payload: msg.utf8Span.span, fin: true, maskKey: mask)
-            var dec = WebSocketFrameDecoder()
+            var dec = WebSocketFrameDecoder(isServer: true)
             // Feed in tiny 7-byte fragments to stress incremental parsing
             var off = 0
             var parsed: WebSocketFrame? = nil

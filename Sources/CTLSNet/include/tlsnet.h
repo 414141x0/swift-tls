@@ -11,6 +11,7 @@
 #include <lifetimebound.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <ptrcheck.h>
 #include <spawn.h>
@@ -30,6 +31,27 @@ static inline bool tls_is_cstr(const char *__sized_by(n) s __noescape, long n) {
 /// Returns current UNIX epoch time in seconds.
 static inline int64_t tls_wall_time_seconds(void) {
     return (int64_t)time(NULL);
+}
+
+/// Milliseconds that only go on, also when somebody sets the clock.
+static inline int64_t tls_monotonic_ms(void) {
+    return (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000);
+}
+
+/// Connects within 10 seconds. `connect` alone can wait for more than a minute.
+static inline int tls_connect(int fd, const struct sockaddr *a, socklen_t n) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int r = connect(fd, a, n);
+    if (r != 0 && errno == EINPROGRESS) {
+        struct pollfd p = {.fd = fd, .events = POLLOUT, .revents = 0};
+        do { r = poll(&p, 1, 10000); } while (r < 0 && errno == EINTR);
+        int error = ETIMEDOUT;
+        socklen_t size = sizeof(error);
+        r = r == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 ? 0 : -1;
+    }
+    fcntl(fd, F_SETFL, flags);
+    return r;
 }
 
 /// Connects a POSIX TCP socket to `host:port` with a 10s I/O timeout.
@@ -72,7 +94,8 @@ static inline int tls_tcp_connect(
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (tls_connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
     }
@@ -171,31 +194,18 @@ static inline int tls_loopback_listen(void *__sized_by(out_len) out_port __noesc
     uint8_t *dst = (uint8_t *)out_port;
     dst[0] = (uint8_t)((port >> 8) & 0xFF);
     dst[1] = (uint8_t)(port & 0xFF);
-    struct timeval tv = {.tv_sec = 120, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return fd;
 }
 
-/// Accepts one loopback HTTP callback request, writes the raw HTTP request into `out_req`,
-/// sends `response` back to the browser, and closes the client socket.
-static inline long tls_loopback_accept_http(
-    int listen_fd,
-    void *__sized_by(out_cap) out_req __noescape,
-    long out_cap,
-    const void *__sized_by(resp_len) response __noescape,
-    long resp_len
-) {
-    if (listen_fd < 0 || out_cap <= 0) return -1;
+/// Waits up to `timeout_ms` for somebody to connect. What they send, and take, has to come within 5 seconds.
+static inline int tls_accept(int listen_fd, int timeout_ms) {
+    if (tls_fd_poll(listen_fd, timeout_ms) <= 0) return -1;
     int client = accept(listen_fd, NULL, NULL);
-    if (client < 0) return -2;
-    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    long n = read(client, out_req, (size_t)out_cap);
-    if (resp_len > 0) {
-        (void)write(client, response, (size_t)resp_len);
-    }
-    close(client);
-    return n;
+    if (client < 0) return -1;
+    int one = 1;
+    setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    tls_tcp_set_timeouts(client, 5000, 5000);
+    return client;
 }
 
 /// Opens a URL in the user's default browser via POSIX `posix_spawn("/usr/bin/open", ...)`.

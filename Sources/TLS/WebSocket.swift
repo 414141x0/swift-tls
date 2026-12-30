@@ -3,6 +3,7 @@
 // ASN1.SIMDBase64, and TLSConnection. Zero Apple frameworks, zero unsafe, zero external deps.
 
 import ASN1
+import CTLSNet
 import CryptoCore
 public import CryptoX509
 import SIMDKit
@@ -25,6 +26,8 @@ public enum WebSocketError: Error, Equatable, Hashable, Sendable {
     case protocolViolation
     /// Frame exceeded the configured maximum payload limit.
     case payloadTooLarge
+    /// Text that isn't UTF-8.
+    case invalidText
     /// Connection was already closed.
     case closed
 }
@@ -176,15 +179,21 @@ public enum WebSocketCodec {
         return out
     }
 
-    /// Encodes an RFC 6455 close payload (`2-byte big-endian code` + optional UTF-8 reason).
+    /// What a close frame says. 1005 stands for none, and is never sent.
     public static func encodeClosePayload(code: UInt16, reason: String = "") -> [UInt8] {
-        let rs = reason.utf8Span.span
-        let take = min(rs.count, 123)
-        var out = [UInt8](repeating: 0, count: 2 &+ take)
-        out[0] = UInt8((code &>> 8) & 0xFF)
-        out[1] = UInt8(code & 0xFF)
-        for i in 0..<take { out[2 &+ i] = rs[i] }
-        return out
+        if code == WebSocketCloseCode.noStatusReceived.rawValue { return [] }
+        // There is place for 125 bytes, and a letter isn't cut in two.
+        var text: [UInt8] = []
+        for c in reason.unicodeScalars { let u = Array(String(c).utf8); if text.count &+ u.count > 123 { break }; text += u }
+        return [UInt8(truncatingIfNeeded: code &>> 8), UInt8(truncatingIfNeeded: code)] + text
+    }
+
+    /// What a close frame said, or nil if it isn't right.
+    static func decodeClosePayload(_ p: [UInt8]) -> (code: UInt16, reason: String)? {
+        if p.isEmpty { return (WebSocketCloseCode.noStatusReceived.rawValue, "") }
+        guard p.count >= 2, let reason = String(validating: p.dropFirst(2), as: UTF8.self) else { return nil }
+        let code = UInt16(p[0]) &<< 8 | UInt16(p[1])
+        return 1000...1003 ~= code || 1007...1014 ~= code || 3000...4999 ~= code ? (code, reason) : nil
     }
 }
 
@@ -193,8 +202,11 @@ public struct WebSocketFrameDecoder: Sendable {
     private var buffer: [UInt8] = []
     private var readOffset: Int = 0
     public let maxPayloadBytes: Int
+    private let isServer: Bool
 
-    public init(maxPayloadBytes: Int = 16 * 1024 * 1024) {
+    /// - Parameter isServer: Whether it reads what clients send. They have to mask it, and servers mustn't.
+    public init(maxPayloadBytes: Int = 16 * 1024 * 1024, isServer: Bool = false) {
+        self.isServer = isServer
         self.maxPayloadBytes = maxPayloadBytes
         self.buffer.reserveCapacity(16384)
     }
@@ -214,8 +226,7 @@ public struct WebSocketFrameDecoder: Sendable {
             buffer.removeLast(readOffset)
             readOffset = 0
         }
-        buffer.reserveCapacity(buffer.count &+ bytes.count)
-        for i in 0..<bytes.count { buffer.append(bytes[i]) }
+        buffer.append(addingCapacity: bytes.count) { for i in bytes.indices { $0.append(bytes[i]) } }
     }
 
     /// Decodes the next complete RFC 6455 wire frame, or returns `nil` if more wire bytes are needed.
@@ -230,6 +241,7 @@ public struct WebSocketFrameDecoder: Sendable {
         guard let opcode = WebSocketOpcode(rawValue: b0 & 0x0F) else { throw .protocolViolation }
 
         let masked = (b1 & 0x80) != 0
+        guard masked == isServer else { throw .protocolViolation }
         let len7 = Int(b1 & 0x7F)
         var cursor = readOffset &+ 2
 
@@ -292,6 +304,8 @@ public struct WebSocketConnection: ~Copyable {
     private var fragmentOpcode: WebSocketOpcode? = nil
     private var fragmentBuffer: [UInt8] = []
     private var isClosed: Bool = false
+    /// Which of those that were offered the server chose.
+    public let subprotocol: String?
 
     /// Negotiated underlying TLS 1.3 connection details (cipher suite, key-exchange group, hostname).
     public var connectionInfo: TLSConnectionInfo { tls.connectionInfo }
@@ -307,17 +321,17 @@ public struct WebSocketConnection: ~Copyable {
         trustStore: X509TrustStore = HTTPSClient.systemTrustStore,
         evaluationTime: Int64? = nil
     ) throws(WebSocketError) {
-        guard let parsed = Self.parseWSSURL(url) else { throw .invalidURL }
-        let policy = CertificateTrustPolicy.tlsServer(hostname: parsed.host, evaluationTime: evaluationTime)
+        guard let place = WebAddress(url, scheme: "wss") else { throw .invalidURL }
+        let policy = CertificateTrustPolicy.tlsServer(hostname: place.host, evaluationTime: evaluationTime)
         let tlsConfig = TLSConfiguration(
-            hostname: parsed.host,
+            hostname: place.host,
             trustStore: trustStore,
             trustPolicy: policy,
             alpnProtocols: ["http/1.1"]
         )
         var conn: TLSConnection
         do {
-            conn = try TLSConnection(configuration: tlsConfig, port: parsed.port)
+            conn = try TLSConnection(configuration: tlsConfig, port: place.port)
         } catch {
             throw .tls(error)
         }
@@ -325,29 +339,13 @@ public struct WebSocketConnection: ~Copyable {
         let clientKey = WebSocketCodec.generateClientKey()
         let keyStr = String(decoding: clientKey, as: UTF8.self)
 
-        var req = "GET \(parsed.path) HTTP/1.1\r\n"
-        req += "Host: \(parsed.host)\r\n"
-        req += "Upgrade: websocket\r\n"
-        req += "Connection: Upgrade\r\n"
-        req += "Sec-WebSocket-Key: \(keyStr)\r\n"
-        req += "Sec-WebSocket-Version: 13\r\n"
-        if !subprotocols.isEmpty {
-            var joined = ""
-            for (idx, proto) in subprotocols.enumerated() {
-                if idx > 0 { joined += ", " }
-                joined += proto
-            }
-            req += "Sec-WebSocket-Protocol: \(joined)\r\n"
-        }
-        var hasUA = false
-        for h in headers {
-            if Self.asciiEqualsCI(h.name.utf8Span.span, "user-agent") { hasUA = true }
-            req += "\(h.name): \(h.value)\r\n"
-        }
-        if !hasUA { req += "User-Agent: \(userAgent)\r\n" }
-        req += "\r\n"
-
-        let reqBytes = [UInt8](req.utf8)
+        var all = [HTTPHeader(name: "Host", value: place.name), HTTPHeader(name: "Upgrade", value: "websocket"), HTTPHeader(name: "Connection", value: "Upgrade"),
+                   HTTPHeader(name: "Sec-WebSocket-Key", value: keyStr), HTTPHeader(name: "Sec-WebSocket-Version", value: "13")]
+        if !subprotocols.isEmpty { all.append(HTTPHeader(name: "Sec-WebSocket-Protocol", value: subprotocols.dropFirst().reduce(subprotocols[0]) { $0 + ", " + $1 })) }
+        if !headers.contains(where: { $0.isNamed("user-agent") }) { all.append(HTTPHeader(name: "User-Agent", value: userAgent)) }
+        all += headers
+        guard all.allSatisfy({ $0.isRight }) else { conn.close(); throw .tls(.invalidRequest) }
+        let reqBytes = Array((all.reduce(into: "GET \(place.path) HTTP/1.1\r\n") { $0 += "\($1.name): \($1.value)\r\n" } + "\r\n").utf8)
         do {
             try conn.writeAll(reqBytes.span)
         } catch {
@@ -372,37 +370,30 @@ public struct WebSocketConnection: ~Copyable {
                 throw .tls(.unexpectedEOF)
             }
             handshakeBuf += chunk
-            headerEnd = Self.findHeaderEnd(handshakeBuf.span)
+            headerEnd = HTTPHead.end(in: handshakeBuf.span, from: handshakeBuf.count &- chunk.count &- 3) ?? -1
             if handshakeBuf.count > 32768 && headerEnd < 0 {
                 conn.close()
                 throw .protocolViolation
             }
         }
 
-        let hsSpan = handshakeBuf.span
-        let status = Self.parseStatusCode(hsSpan.extracting(first: headerEnd))
-        guard status == 101 else {
-            conn.close()
-            throw .upgradeRejected(statusCode: status)
-        }
-
-        let expectedAccept = WebSocketCodec.computeAcceptKey(for: clientKey.span)
-        guard let actualAccept = Self.extractHeader(hsSpan.extracting(first: headerEnd), name: "sec-websocket-accept"),
-              constantTimeEqual(actualAccept.span, expectedAccept.span)
-        else {
-            conn.close()
-            throw .invalidAcceptHeader
-        }
+        guard let head = try? HTTPHead(Array(handshakeBuf[..<headerEnd])) else { conn.close(); throw .protocolViolation }
+        guard head.status == 101 else { conn.close(); throw .upgradeRejected(statusCode: head.status) }
+        guard let accept = head.value("sec-websocket-accept"), accept.utf8.elementsEqual(WebSocketCodec.computeAcceptKey(for: clientKey.span)) else { conn.close(); throw .invalidAcceptHeader }
+        // It may only choose from what was offered, and that weren't any extensions.
+        let chosen = head.value("sec-websocket-protocol")
+        guard head.has("upgrade", "websocket"), head.has("connection", "upgrade"), head.value("sec-websocket-extensions") == nil, chosen.map({ subprotocols.contains($0) }) ?? true else { conn.close(); throw .protocolViolation }
 
         var dec = WebSocketFrameDecoder(maxPayloadBytes: maxPayloadBytes)
         if headerEnd < handshakeBuf.count {
-            dec.feed(hsSpan.extracting(headerEnd..<handshakeBuf.count))
+            dec.feed(handshakeBuf.span.extracting(headerEnd..<handshakeBuf.count))
         }
         // Long-lived full-duplex stream: rely on explicit poll timeouts rather than 10s read socket timeout.
         conn.setTimeouts(readMilliseconds: 0, writeMilliseconds: 15_000)
 
         self.tls = conn
         self.decoder = dec
+        self.subprotocol = chosen
     }
 
     /// Sends a masked UTF-8 text WebSocket message.
@@ -427,105 +418,79 @@ public struct WebSocketConnection: ~Copyable {
         try sendFrame(opcode: .pong, payload: payload)
     }
 
-    /// Receives the next complete application or close message, waiting at most `timeoutMilliseconds`.
+    /// The next message, or nil if none was complete within this time (-1 is forever). Answers pings by itself.
     ///
-    /// Automatically replies to server Ping frames with Pong. Returns `nil` when `timeoutMilliseconds`
-    /// elapses with no complete message ready; returns `.close` on clean close or peer EOF.
+    /// The last one is `.close`. After what isn't right the other side is told why, and nothing more can be sent or received.
     public mutating func receive(timeoutMilliseconds: Int32 = -1) throws(WebSocketError) -> WebSocketMessage? {
         guard !isClosed else { throw .closed }
+        do {
+            return try next(until: timeoutMilliseconds < 0 ? .max : tls_monotonic_ms() &+ Int64(timeoutMilliseconds))
+        } catch {
+            switch error {
+            case .protocolViolation: sayClose(.protocolError)
+            case .payloadTooLarge: sayClose(.messageTooBig)
+            case .invalidText: sayClose(.invalidPayloadData)
+            default: break
+            }
+            isClosed = true
+            throw error
+        }
+    }
 
+    private mutating func next(until end: Int64) throws(WebSocketError) -> WebSocketMessage? {
         while true {
-            if let frame = try decoder.nextFrame() {
+            while let frame = try decoder.nextFrame() {
                 switch frame.opcode {
-                case .ping:
-                    try sendPong(frame.payload.span)
-                    continue
-                case .pong:
-                    continue
+                case .ping: try sendPong(frame.payload.span)
+                case .pong: break
                 case .close:
+                    guard let said = WebSocketCodec.decodeClosePayload(frame.payload) else { throw .protocolViolation }
+                    sayClose(said.code)
                     isClosed = true
-                    var code: UInt16 = WebSocketCloseCode.noStatusReceived.rawValue
-                    var reason = ""
-                    if frame.payload.count >= 2 {
-                        code = (UInt16(frame.payload[0]) &<< 8) | UInt16(frame.payload[1])
-                        if frame.payload.count > 2 {
-                            let rBytes = [UInt8](capacity: frame.payload.count &- 2) { out in
-                                for i in 2..<frame.payload.count { out.append(frame.payload[i]) }
-                            }
-                            reason = String(decoding: rBytes, as: UTF8.self)
-                        }
-                    }
-                    // Echo close frame per RFC 6455 §5.5.1 (best-effort)
-                    let closePayload = WebSocketCodec.encodeClosePayload(code: code)
-                    let key = Self.randomMaskKey()
-                    let wire = WebSocketCodec.encodeFrame(opcode: .close, payload: closePayload.span, fin: true, maskKey: key)
-                    try? tls.writeAll(wire.span)
-                    return .close(code: code, reason: reason)
-
+                    return .close(code: said.code, reason: said.reason)
                 case .text, .binary:
                     guard fragmentOpcode == nil else { throw .protocolViolation }
-                    if frame.fin {
-                        if frame.opcode == .text {
-                            return .text(String(decoding: frame.payload, as: UTF8.self))
-                        } else {
-                            return .binary(frame.payload)
-                        }
-                    } else {
-                        fragmentOpcode = frame.opcode
-                        fragmentBuffer = frame.payload
-                        continue
-                    }
-
+                    if frame.fin { return try Self.message(frame.opcode, frame.payload) }
+                    fragmentOpcode = frame.opcode
+                    fragmentBuffer = frame.payload
                 case .continuation:
-                    guard let startOp = fragmentOpcode else { throw .protocolViolation }
+                    guard let kind = fragmentOpcode else { throw .protocolViolation }
+                    guard frame.payload.count <= decoder.maxPayloadBytes &- fragmentBuffer.count else { throw .payloadTooLarge }
                     fragmentBuffer += frame.payload
-                    if fragmentBuffer.count > decoder.maxPayloadBytes {
-                        fragmentBuffer.removeAll(keepingCapacity: false)
-                        fragmentOpcode = nil
-                        throw .payloadTooLarge
-                    }
                     if frame.fin {
-                        let assembled = fragmentBuffer
-                        fragmentBuffer.removeAll(keepingCapacity: true)
                         fragmentOpcode = nil
-                        if startOp == .text {
-                            return .text(String(decoding: assembled, as: UTF8.self))
-                        } else {
-                            return .binary(assembled)
-                        }
+                        let all = fragmentBuffer
+                        fragmentBuffer = []
+                        return try Self.message(kind, all)
                     }
-                    continue
                 }
             }
-
-            // Need more TLS plaintext bytes
-            let chunk: [UInt8]?
-            do {
-                chunk = try tls.readChunk(timeoutMilliseconds: timeoutMilliseconds)
-            } catch {
+            let left = end == .max ? -1 : Int32(clamping: max(0, end &- tls_monotonic_ms())), part: [UInt8]?
+            do { part = try tls.readChunk(timeoutMilliseconds: left) } catch { throw .tls(error) }
+            guard let part else { return nil }
+            if part.isEmpty {
                 isClosed = true
-                throw .tls(error)
+                return .close(code: WebSocketCloseCode.abnormalClosure.rawValue, reason: "")
             }
-            guard let bytes = chunk else {
-                // Poll timed out cleanly — caller can send heartbeat/outbound commands now
-                return nil
-            }
-            if bytes.isEmpty {
-                isClosed = true
-                return .close(code: WebSocketCloseCode.abnormalClosure.rawValue, reason: "EOF")
-            }
-            decoder.feed(bytes.span)
+            decoder.feed(part.span)
         }
+    }
+
+    private static func message(_ kind: WebSocketOpcode, _ payload: [UInt8]) throws(WebSocketError) -> WebSocketMessage {
+        guard kind == .text else { return .binary(payload) }
+        guard let text = String(validating: payload, as: UTF8.self) else { throw .invalidText }
+        return .text(text)
+    }
+
+    private mutating func sayClose(_ code: WebSocketCloseCode) { sayClose(code.rawValue) }
+    private mutating func sayClose(_ code: UInt16, reason: String = "") {
+        let wire = WebSocketCodec.encodeFrame(opcode: .close, payload: WebSocketCodec.encodeClosePayload(code: code, reason: reason).span, maskKey: Self.randomMaskKey())
+        try? tls.writeAll(wire.span)
     }
 
     /// Sends an RFC 6455 close control frame, tears down TLS 1.3 with `close_notify`, and closes the socket.
     public consuming func close(code: WebSocketCloseCode = .normalClosure, reason: String = "") {
-        if !isClosed {
-            let payload = WebSocketCodec.encodeClosePayload(code: code.rawValue, reason: reason)
-            let key = Self.randomMaskKey()
-            let wire = WebSocketCodec.encodeFrame(opcode: .close, payload: payload.span, fin: true, maskKey: key)
-            try? tls.writeAll(wire.span)
-        }
+        if !isClosed { sayClose(code.rawValue, reason: reason) }
         tls.close()
     }
 
@@ -548,114 +513,5 @@ public struct WebSocketConnection: ~Copyable {
         var ms = key.mutableSpan
         fillSecureRandom(&ms)
         return key
-    }
-
-    private static func parseWSSURL(_ url: String) -> (host: String, port: UInt16, path: String)? {
-        let s = url.utf8Span.span
-        guard s.count > 6 else { return nil }
-        let prefix = "wss://".utf8Span.span
-        for i in 0..<6 where s[i] != prefix[i] { return nil }
-
-        var pathIdx = s.count
-        for i in 6..<s.count where s[i] == 0x2F || s[i] == 0x3F { pathIdx = i; break }
-        let hostPort = s.extracting(6..<pathIdx)
-        var colonIdx = hostPort.count
-        for i in 0..<hostPort.count where hostPort[i] == 0x3A { colonIdx = i; break }
-
-        let hostBytes = [UInt8](capacity: colonIdx) { out in
-            for i in 0..<colonIdx { out.append(hostPort[i]) }
-        }
-        let host = String(decoding: hostBytes, as: UTF8.self)
-        guard !host.isEmpty else { return nil }
-
-        var port: UInt16 = 443
-        if colonIdx &+ 1 < hostPort.count {
-            var p = 0
-            for i in (colonIdx &+ 1)..<hostPort.count {
-                let c = hostPort[i]
-                guard c >= 0x30 && c <= 0x39 else { return nil }
-                p = p &* 10 &+ Int(c &- 0x30)
-            }
-            if p > 0 && p <= 65535 { port = UInt16(p) }
-        }
-
-        let path: String
-        if pathIdx < s.count {
-            if s[pathIdx] == 0x3F {
-                let pBytes = [UInt8](capacity: 1 &+ (s.count &- pathIdx)) { out in
-                    out.append(0x2F)
-                    for i in pathIdx..<s.count { out.append(s[i]) }
-                }
-                path = String(decoding: pBytes, as: UTF8.self)
-            } else {
-                let pBytes = [UInt8](capacity: s.count &- pathIdx) { out in
-                    for i in pathIdx..<s.count { out.append(s[i]) }
-                }
-                path = String(decoding: pBytes, as: UTF8.self)
-            }
-        } else {
-            path = "/"
-        }
-        return (host, port, path)
-    }
-
-    private static func findHeaderEnd(_ raw: borrowing Span<UInt8>) -> Int {
-        var scan = 0
-        while scan &+ 3 < raw.count {
-            guard let cr = raw.bytes.firstByte(from: scan, where: { $0 .== 0x0D }) else { break }
-            if cr &+ 3 < raw.count && raw[cr &+ 1] == 0x0A && raw[cr &+ 2] == 0x0D && raw[cr &+ 3] == 0x0A {
-                return cr &+ 4
-            }
-            scan = cr &+ 1
-        }
-        return -1
-    }
-
-    private static func parseStatusCode(_ head: borrowing Span<UInt8>) -> Int {
-        guard let sp = head.bytes.firstByte(from: 0, where: { $0 .== 0x20 }), sp &+ 4 <= head.count else {
-            return 0
-        }
-        var status = 0
-        for i in 0..<3 {
-            let c = head[sp &+ 1 &+ i]
-            guard c >= 0x30 && c <= 0x39 else { return 0 }
-            status = status &* 10 &+ Int(c &- 0x30)
-        }
-        return status
-    }
-
-    private static func extractHeader(_ head: borrowing Span<UInt8>, name targetName: String) -> [UInt8]? {
-        var lineStart = 0
-        while lineStart < head.count &- 2 {
-            var lineEnd = lineStart
-            while lineEnd < head.count &- 1 && !(head[lineEnd] == 0x0D && head[lineEnd &+ 1] == 0x0A) { lineEnd &+= 1 }
-            let line = head.extracting(lineStart..<lineEnd)
-            var colon = -1
-            for i in 0..<line.count where line[i] == 0x3A { colon = i; break }
-            if colon > 0 {
-                let name = line.extracting(0..<colon)
-                if asciiEqualsCI(name, targetName) {
-                    var valStart = colon &+ 1
-                    while valStart < line.count && (line[valStart] == 0x20 || line[valStart] == 0x09) { valStart &+= 1 }
-                    var valEnd = line.count
-                    while valEnd > valStart && (line[valEnd &- 1] == 0x20 || line[valEnd &- 1] == 0x09) { valEnd &-= 1 }
-                    return [UInt8](capacity: valEnd &- valStart) { out in
-                        for i in valStart..<valEnd { out.append(line[i]) }
-                    }
-                }
-            }
-            lineStart = lineEnd &+ 2
-        }
-        return nil
-    }
-
-    private static func asciiEqualsCI(_ s: borrowing Span<UInt8>, _ lit: String) -> Bool {
-        let l = lit.utf8Span.span
-        guard s.count == l.count else { return false }
-        for i in 0..<s.count {
-            let a = (s[i] >= 0x41 && s[i] <= 0x5A) ? (s[i] | 0x20) : s[i]
-            if a != l[i] { return false }
-        }
-        return true
     }
 }

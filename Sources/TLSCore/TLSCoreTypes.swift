@@ -29,6 +29,9 @@ public enum TLSError: Error, Equatable, Hashable, Sendable {
     case serverAlert(level: UInt8, alert: TLSAlert, rawCode: UInt8)
     case httpProtocolError
     case tooManyRedirects
+    /// A name or a value has something that can't be sent, such as a line break.
+    case invalidRequest
+    case responseTooLarge
 
     /// Convenience constructor mapping a wire alert byte to a typed ``TLSAlert``.
     public static func alert(level: UInt8, code: UInt8) -> TLSError {
@@ -57,6 +60,8 @@ public enum TLSError: Error, Equatable, Hashable, Sendable {
         case .serverAlert(let l, let a, let raw): "serverAlert(\(l),\(a.name)#\(raw))"
         case .httpProtocolError: "httpProtocolError"
         case .tooManyRedirects: "tooManyRedirects"
+        case .invalidRequest: "invalidRequest"
+        case .responseTooLarge: "responseTooLarge"
         }
     }
 }

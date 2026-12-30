@@ -1,14 +1,6 @@
-// swift-tools-version: 6.2
-// swift-tls — Pure Embedded Swift TLS 1.3 & QUIC TLS Stack
-// Layered into:
-//   - TLSTypes (zero-dependency TLS protocol vocabulary shared by Stream TLS, DTLS, and QUIC)
-//   - TLSCore  (pure sans-I/O RFC 8446 Client + Server + Hybrid PQ + QUIC TLS: zero sockets/I/O)
-//   - TLS      (POSIX TCP adapter + HTTP/1.1 client over TLSCore, CTLSNet, ByteCodecs, SIMDKit)
+// swift-tools-version: 6.4
 
-import Foundation
 import PackageDescription
-
-let useLocalDeps = ProcessInfo.processInfo.environment["USE_LOCAL_DEPS"] != nil
 
 let embeddedSettings: [SwiftSetting] = [
     .enableExperimentalFeature("Lifetimes"),
@@ -20,28 +12,20 @@ let embeddedSettings: [SwiftSetting] = [
 
 let package = Package(
     name: "swift-tls",
-    platforms: [.macOS(.v15), .iOS(.v18)],
+    platforms: [.macOS("27.0"), .iOS("27.0"), .tvOS("27.0"), .visionOS("27.0")],
     products: [
         .library(name: "TLSTypes", targets: ["TLSTypes"]),
         .library(name: "TLSCore", targets: ["TLSCore"]),
         .library(name: "TLS", targets: ["TLS"]),
-        .executable(name: "TLSLiveTest", targets: ["TLSLiveTest"]),
     ],
-    dependencies: useLocalDeps ? [
-        .package(path: "../swift-cryptography"),
-        .package(path: "../swift-cg"),
-        .package(path: "../swift-simd"),
-    ] : [
-        .package(url: "https://github.com/414141x0/swift-cryptography.git", branch: "main"),
-        .package(url: "https://github.com/414141x0/swift-cg.git", branch: "main"),
-        .package(url: "https://github.com/414141x0/swift-simd.git", branch: "main"),
+    dependencies: [
+        .package(url: "https://github.com/414141x0/swift-cryptography.git", .upToNextMinor(from: "0.1.0")),
+        .package(url: "https://github.com/414141x0/swift-cg.git", .upToNextMinor(from: "0.4.4")),
+        .package(url: "https://github.com/414141x0/swift-simd.git", from: "0.6.0"),
     ],
     targets: [
-        .target(
-            name: "CTLSNet",
-            path: "Sources/CTLSNet",
-            publicHeadersPath: "include"
-        ),
+        // Only a header, so there is nothing to build.
+        .systemLibrary(name: "CTLSNet", path: "Sources/CTLSNet/include"),
         .target(
             name: "TLSTypes",
             swiftSettings: embeddedSettings
@@ -50,6 +34,7 @@ let package = Package(
             name: "TLSCore",
             dependencies: [
                 "TLSTypes",
+                .product(name: "NetTypes", package: "swift-cryptography"),
                 .product(name: "CryptoCore", package: "swift-cryptography"),
                 .product(name: "CryptoX509", package: "swift-cryptography"),
             ],
@@ -61,6 +46,7 @@ let package = Package(
                 "TLSTypes",
                 "TLSCore",
                 "CTLSNet",
+                .product(name: "NetTypes", package: "swift-cryptography"),
                 .product(name: "ASN1", package: "swift-cryptography"),
                 .product(name: "CryptoCore", package: "swift-cryptography"),
                 .product(name: "CryptoX509", package: "swift-cryptography"),
@@ -77,6 +63,11 @@ let package = Package(
                 "TLS",
                 .product(name: "ByteCodecs", package: "swift-cg"),
             ],
+            swiftSettings: embeddedSettings
+        ),
+        .testTarget(
+            name: "TLSTests",
+            dependencies: ["TLSTypes", "TLSCore", "TLS", "CTLSNet", .product(name: "CryptoCore", package: "swift-cryptography"), .product(name: "ASN1", package: "swift-cryptography"), .product(name: "CryptoX509", package: "swift-cryptography"), .product(name: "ByteCodecs", package: "swift-cg")],
             swiftSettings: embeddedSettings
         ),
     ]
