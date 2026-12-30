@@ -218,7 +218,7 @@ public enum HTTPSClient {
         var req = "\(method) \(path) HTTP/1.1\r\n"
         req += "Host: \(host)\r\n"
         req += "User-Agent: Masthain/1.0 (EmbeddedSwift-TLS)\r\n"
-        req += "Accept: application/json, image/*;q=0.8\r\n"
+        req += "Accept: application/json, image/*, video/*, audio/*, */*;q=0.8\r\n"
         req += "Accept-Encoding: gzip\r\n"
         if !accessToken.isEmpty {
             req += "Authorization: Bearer \(accessToken)\r\n"
