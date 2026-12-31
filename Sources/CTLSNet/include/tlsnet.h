@@ -82,11 +82,11 @@ static inline int tls_tcp_connect(
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
-    struct addrinfo *res = NULL;
+    struct addrinfo *__single res = NULL;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
 
     int fd = -1;
-    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+    for (struct addrinfo *__single rp = res; rp != NULL; rp = __unsafe_forge_single(struct addrinfo *, rp->ai_next)) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
         struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
@@ -95,7 +95,7 @@ static inline int tls_tcp_connect(
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        if (tls_connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        if (tls_connect(fd, __unsafe_forge_bidi_indexable(struct sockaddr *, rp->ai_addr, rp->ai_addrlen), rp->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
     }

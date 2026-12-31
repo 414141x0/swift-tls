@@ -19,9 +19,9 @@ let package = Package(
         .library(name: "TLS", targets: ["TLS"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/414141x0/swift-cryptography.git", .upToNextMinor(from: "0.1.0")),
+        .package(url: "https://github.com/414141x0/swift-cryptography.git", .upToNextMinor(from: "0.1.2")),
         .package(url: "https://github.com/414141x0/swift-cg.git", .upToNextMinor(from: "0.4.4")),
-        .package(url: "https://github.com/414141x0/swift-simd.git", from: "0.6.0"),
+        .package(url: "https://github.com/414141x0/swift-simd.git", from: "0.6.3"),
     ],
     targets: [
         // Only a header, so there is nothing to build.
